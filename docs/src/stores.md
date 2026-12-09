@@ -37,13 +37,13 @@ Prints each item as JSON to stdout — useful for debugging:
 // or just omit .store() — StdoutStore is the default
 ```
 
-## Store Buffering and Backpressure
+## Store Buffering and Backpressure _(unreleased on `main`)_
 
 By default, request tasks write accepted items directly to the configured store.
 This preserves simple ordering and reports direct store time under
 `CrawlReport::timings.store`.
 
-For high-concurrency crawls or slow downstream stores, enable Kumo's bounded
+On `main` (unreleased; not yet in published `kumo 0.5.0`), for high-concurrency crawls or slow downstream stores, enable Kumo's bounded
 store buffer:
 
 ```rust
@@ -113,7 +113,7 @@ For `run_all()`, the store is shared by all registered spiders, so each returned
 Requires `features = ["postgres"]`.
 
 ```toml
-kumo = { version = "0.2", features = ["postgres"] }
+kumo = { version = "0.5", features = ["postgres"] }
 ```
 
 ```rust
@@ -134,7 +134,7 @@ transaction.
 Requires `features = ["sqlite"]`.
 
 ```toml
-kumo = { version = "0.2", features = ["sqlite"] }
+kumo = { version = "0.5", features = ["sqlite"] }
 ```
 
 ```rust
@@ -153,7 +153,7 @@ transaction.
 Requires `features = ["mysql"]`.
 
 ```toml
-kumo = { version = "0.2", features = ["mysql"] }
+kumo = { version = "0.5", features = ["mysql"] }
 ```
 
 ```rust
@@ -172,7 +172,7 @@ transaction.
 
 Requires `features = ["cloud"]`. For specific providers, also enable `cloud-s3`, `cloud-gcs`, or `cloud-azure`.
 
-`CloudStore` wraps any [`object_store`](https://docs.rs/object_store) backend — S3, GCS, Azure Blob, local filesystem, or in-memory. You configure the backend yourself and pass it in as `Arc<dyn ObjectStore>`, so kumo has no hardcoded cloud logic.
+`CloudStore` wraps any [`object_store`](https://docs.rs/object_store) backend — S3, GCS, Azure Blob, local filesystem, or in-memory (`object_store 0.13.2` in published `kumo 0.5.0`; `object_store 0.14.2` on `main`). You configure the backend yourself and pass it in as `Arc<dyn ObjectStore>`, so kumo has no hardcoded cloud logic.
 
 Items are buffered in memory during the crawl and written as a single object on completion.
 
@@ -188,16 +188,16 @@ Items are buffered in memory during the crawl and written as a single object on 
 
 ```toml
 # base — enables LocalFileSystem + InMemory backends
-kumo = { version = "0.2", features = ["cloud"] }
+kumo = { version = "0.5", features = ["cloud"] }
 
 # S3
-kumo = { version = "0.2", features = ["cloud-s3"] }
+kumo = { version = "0.5", features = ["cloud-s3"] }
 
 # GCS
-kumo = { version = "0.2", features = ["cloud-gcs"] }
+kumo = { version = "0.5", features = ["cloud-gcs"] }
 
 # Azure Blob
-kumo = { version = "0.2", features = ["cloud-azure"] }
+kumo = { version = "0.5", features = ["cloud-azure"] }
 ```
 
 ### Local filesystem (dev / CI)

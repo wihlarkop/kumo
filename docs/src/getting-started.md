@@ -6,23 +6,37 @@ description: Install kumo and write your first Rust web spider in minutes - step
 
 ## Prerequisites
 
-- Rust 1.94+ (stable toolchain)
+- **Rust 1.94+** (stable toolchain, Rust 2024 edition) for core `kumo` and standard features
+  - **Optional `stealth` feature (`main` / next release):** targets **Rust 1.98+** (pending final isolated verification) because `wreq 0.16.5` and `wreq-util 0.2.1` declare `rust-version = "1.98"`, plus **cmake** and **nasm** to build BoringSSL.
+  - **`derive` feature (`kumo-derive`):** `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains and generated macro code currently references `::async_trait::async_trait` (and `::serde_json::*` when `llm_fallback` is used). Use `kumo`'s Rust **1.94+** MSRV and keep `async-trait` (plus `serde_json` for `llm_fallback`) in `[dependencies]` until [#161](https://github.com/wihlarkop/kumo/issues/161) is resolved.
 - `tokio` runtime
 - `async-trait` crate
 
 ## Installation
 
-Add kumo to your `Cargo.toml`:
+Add `kumo` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kumo = "0.2"
+kumo = "0.5"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-For optional features (database stores, browser mode, LLM extraction) see [Feature Flags](feature-flags.md).
+To enable `#[derive(Extract)]`, turn on the `derive` feature on `kumo` rather than adding `kumo-derive` directly:
+
+```toml
+[dependencies]
+kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+```
+
+`kumo` (`0.5.0` on crates.io) and its companion procedural-macro crate `kumo-derive` (`0.1.3` on crates.io) are versioned and published independently. Enabling `features = ["derive"]` on `kumo` selects the compatible `kumo-derive` release and re-exports the `Extract` derive macro in `kumo::prelude::*`.
+
+For optional features (database stores, browser mode, LLM extraction) and notes on published `0.5.0` versus unreleased `main` additions, see [Feature Flags](feature-flags.md).
 
 ## Your First Spider
 
@@ -81,9 +95,9 @@ Use `CrawlEngine::builder()` to configure and launch:
 #[tokio::main]
 async fn main() -> Result<(), KumoError> {
     CrawlEngine::builder()
-        .concurrency(5)                                            // parallel requests
-        .middleware(DefaultHeaders::new().user_agent("kumo/0.2")) // set User-Agent
-        .store(JsonlStore::new("quotes.jsonl")?)                  // write to JSONL
+        .concurrency(5)                                                // parallel requests
+        .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0")) // set application User-Agent
+        .store(JsonlStore::new("quotes.jsonl")?)                       // write to JSONL
         .run(QuotesSpider)
         .await?;
     Ok(())

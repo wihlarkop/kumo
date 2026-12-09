@@ -10,7 +10,7 @@ pipeline drop is automatically traced with structured fields.
 ## Installation
 
 ```toml
-kumo = { version = "0.2", features = ["otel"] }
+kumo = { version = "0.5", features = ["otel"] }
 ```
 
 ## Usage
@@ -73,9 +73,9 @@ RUST_LOG=kumo=debug,info cargo run --features otel
 | Frontier enqueue | `url`, `depth` |
 | Robots.txt fetch | `domain`, `cached` |
 
-## Production Metrics
+## Production Metrics _(unreleased on `main`)_
 
-When `kumo::otel::init()` is active, Kumo also exports production crawl metrics
+On `main` (unreleased; published `kumo 0.5.0` exports OTLP trace spans only), when `kumo::otel::init()` is active, Kumo also exports production crawl metrics
 through the same OTLP endpoint. Request, page, item, retry, error, robots, and
 skip counters are recorded live while the crawl runs. Fetch latency and total
 successful request duration are recorded as histograms per successful request.

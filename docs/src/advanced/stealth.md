@@ -3,12 +3,14 @@
 The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, which spoofs TLS fingerprints and HTTP/2 settings to mimic real browsers. Combined with `BrowserConfig::stealth()`, it also patches JavaScript APIs (navigator, plugins, webGL) that bot-detection systems probe.
 
 !!! warning "Toolchain & MSRV requirement"
-    Core Kumo supports Rust **1.94** (`rust-version = "1.94"`). Enabling the
-    optional `stealth` feature targets Rust **1.98 or newer** (pending final
-    verification) because `wreq 0.16.5` and `wreq-util 0.2.1` declare
-    `rust-version = "1.98"`. Cargo's package-level `rust-version` cannot express
-    a feature-specific MSRV, so downstream consumers enabling `stealth` must
-    build with Rust 1.98+.
+    Core Kumo supports Rust **1.94** (`rust-version = "1.94"`). On `main` (for
+    the next release), enabling the optional `stealth` feature targets Rust
+    **1.98 or newer** (pending final verification) because `wreq 0.16.5` and
+    `wreq-util 0.2.1` declare `rust-version = "1.98"`. Cargo's package-level
+    `rust-version` cannot express a feature-specific MSRV, so downstream
+    consumers enabling `stealth` on `main` must build with Rust 1.98+.
+    Published `kumo 0.5.0` on crates.io still locks legacy yanked `wreq 5.3.0`
+    and `GPL-3.0` `wreq-util 2.2.6`.
 
 !!! warning "Build requirements"
     The `stealth` feature compiles BoringSSL (`btls-sys`) from source. You need **cmake** and **nasm** on your build machine:
@@ -27,7 +29,7 @@ The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, wh
 ## Installation
 
 ```toml
-kumo = { version = "0.3", features = ["stealth"] }
+kumo = { version = "0.5", features = ["stealth"] }
 ```
 
 ## Migration Notes

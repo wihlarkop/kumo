@@ -106,7 +106,7 @@ async fn main() -> Result<(), KumoError> {
                 .on_status(503)
                 .on_status(504),
         )
-        .middleware(DefaultHeaders::new().user_agent("kumo-production-example/0.3"))
+        .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
         .middleware(StatusRetry::new())
         .fingerprint_policy(FingerprintPolicy::default().strip_tracking_params(true))
         .frontier(frontier)

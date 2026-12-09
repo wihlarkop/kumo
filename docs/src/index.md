@@ -52,11 +52,13 @@ universal production guarantees. Full methodology and reproduction steps in
 
 ```toml
 [dependencies]
-kumo = "0.2"
+kumo = "0.5"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
+
+Core `kumo` requires Rust **1.94+**. See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV notes, and the difference between published `kumo 0.5.0` and unreleased `main` changes.
 
 ## 30-Second Example
 
@@ -102,7 +104,7 @@ impl Spider for QuotesSpider {
 async fn main() -> Result<(), KumoError> {
     CrawlEngine::builder()
         .concurrency(5)
-        .middleware(DefaultHeaders::new().user_agent("kumo/0.2"))
+        .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
         .store(JsonlStore::new("quotes.jsonl")?)
         .run(QuotesSpider)
         .await?;

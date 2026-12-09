@@ -84,11 +84,17 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-For `#[derive(Extract)]`:
+For `#[derive(Extract)]` (enables the companion `kumo-derive` `0.1.3` proc-macro crate; do not depend on `kumo-derive` directly):
 
 ```toml
+[dependencies]
 kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
 ```
+
+> **MSRV & version notes:** Core `kumo` requires Rust **1.94+** (`rust-version = "1.94"`). On `main` (unreleased), the optional `stealth` feature targets Rust **1.98+** (`wreq 0.16.5` / `wreq-util 0.2.1`, pending final verification; published `kumo 0.5.0` still locks legacy yanked `wreq 5.3.0` / `GPL-3.0` `wreq-util 2.2.6`). Published `kumo-derive 0.1.3` supports `String` and `Option<String>` fields (numeric/boolean scalars, `Vec<T>`, and nested structs on `main` are unreleased, and `kumo-derive` MSRV/macro-hygiene fixes are tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)). See [Getting Started](https://kumo.wihlarkop.com/getting-started/) and [Feature Flags](https://kumo.wihlarkop.com/feature-flags/) for details.
 
 ## Quick Start
 
@@ -134,7 +140,7 @@ impl Spider for QuotesSpider {
 async fn main() -> Result<(), KumoError> {
     CrawlEngine::builder()
         .concurrency(5)
-        .middleware(DefaultHeaders::new().user_agent("kumo/0.4"))
+        .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
         .store(JsonlStore::new("quotes.jsonl")?)
         .run(QuotesSpider)
         .await?;

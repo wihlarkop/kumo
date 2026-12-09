@@ -89,7 +89,7 @@ HTTP client per proxy URL, so connections are reused without sharing cookies
 or connection pools between proxies. These clients inherit the engine's
 concurrency, request timeout, User-Agent, and TCP keepalive settings.
 
-`ProxyRotator` also tracks per-proxy successes, failures, consecutive failures,
+On `main` (unreleased; not yet in published `kumo 0.5.0`), `ProxyRotator` also tracks per-proxy successes, failures, consecutive failures,
 and circuit-breaker state. By default, a proxy circuit opens for 60 seconds
 after three consecutive failed request attempts, and open proxies are skipped:
 

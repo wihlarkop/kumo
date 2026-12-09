@@ -10,12 +10,21 @@ description: Use #[derive(Extract)] from kumo-derive to generate CSS extraction 
 
 ```toml
 [dependencies]
-kumo = { version = "0.2", features = ["derive"] }
+kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
 ```
 
-The `derive` feature automatically pulls in `kumo-derive`.
+The `derive` feature on `kumo` pulls in the companion `kumo-derive` procedural-macro crate (`0.1.3` on crates.io) and re-exports the `Extract` derive macro through `kumo::prelude::*`. Do not depend on `kumo-derive` directly in your `Cargo.toml` — `kumo` and `kumo-derive` are versioned independently (`kumo 0.5.0` depends on `kumo-derive 0.1.3`).
+
+!!! warning "Published `0.5.0` (`kumo-derive 0.1.3`) vs. unreleased `main` & MSRV (#161)"
+    - **Published on crates.io (`kumo 0.5.0` / `kumo-derive 0.1.3`):** supports `String` and `Option<String>` fields, plus `css`, `attr`, `re`, `text`, `default`, `transform`, and `llm_fallback`.
+    - **Unreleased on `main`:** numeric scalar fields (`u32`, `f64`, etc.), `bool`, `Option<T>`, `Vec<T>`, and nested `Extract` structs (`Seller`, `Option<Seller>`, `Vec<Seller>`) are implemented on `main` (`#96`, `#99`) and will ship in the next `kumo-derive` / `kumo` release.
+    - **MSRV & downstream dependencies ([#161](https://github.com/wihlarkop/kumo/issues/161)):** `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains; always use `kumo`'s Rust **1.94+** MSRV. Generated `Extract` impls also currently reference `::async_trait::async_trait` (and `::serde_json::*` when `llm_fallback` is used), so downstream crates must include `async-trait` (and `serde_json` for `llm_fallback`) in `[dependencies]` until `#161` is resolved.
 
 ## Basic Usage
+
+In published `kumo 0.5.0` (`kumo-derive 0.1.3`), use `String` and `Option<String>` fields:
 
 ```rust
 use kumo::prelude::*;
@@ -27,10 +36,10 @@ struct Book {
     title: String,
 
     #[extract(css = ".price_color", re = r"[\d.]+")]
-    price: f64,
+    price: String,
 
-    #[extract(css = ".availability")]
-    availability: String,
+    #[extract(css = ".availability", transform = "trim")]
+    availability: Option<String>,
 }
 
 // In parse():
@@ -42,6 +51,8 @@ async fn parse(&self, res: &Response) -> Result<Output<Self::Item>, KumoError> {
     Ok(Output::new().items(books))
 }
 ```
+
+On `main` (unreleased), `#[derive(Extract)]` also parses numeric scalars, booleans, `Vec<T>`, and nested `Extract` structs automatically (for example `price: f64` and `tags: Vec<String>`).
 
 ## Field Options
 
@@ -139,11 +150,12 @@ let book = Book::extract_from(&el, Some(&client)).await?;
 fields and cannot be combined with `default`; fallback chains are not
 supported.
 
-### Nested structs
+### Nested structs _(unreleased on `main`)_
 
-Nested fields can point at another type that also derives or implements
-`Extract`. The nested field's `css` selector chooses the sub-element, then Kumo
-runs that nested extractor inside the sub-element:
+On `main` (pending the next `kumo-derive` release), nested fields can point at
+another type that also derives or implements `Extract`. The nested field's `css`
+selector chooses the sub-element, then Kumo runs that nested extractor inside
+the sub-element:
 
 ```rust
 #[derive(Debug, Serialize, Extract)]
@@ -176,16 +188,17 @@ Nested fields only support `css` on the outer field. Put `attr`, `re`,
 
 ## Field Types
 
-| Type | Behaviour when selector finds nothing |
-|------|--------------------------------------|
-| `String` | Returns `""` (or `default` value if set) |
-| numeric scalars (`u32`, `f64`, etc.) | Returns an extraction error unless `default` is set |
-| `bool` | Returns an extraction error unless `default` is set |
-| `Option<T>` | Returns `None` |
-| `Vec<T>` | Returns an empty vector |
-| nested `Extract` struct | Extracts from the first matching sub-element or returns an error when missing |
-| `Option<Nested>` | Extracts from the first matching sub-element or returns `None` |
-| `Vec<Nested>` | Extracts one nested value per matching sub-element |
+| Type | Availability | Behaviour when selector finds nothing |
+|------|--------------|--------------------------------------|
+| `String` | `0.5.0` (`kumo-derive 0.1.3`) | Returns `""` (or `default` value if set) |
+| `Option<String>` | `0.5.0` (`kumo-derive 0.1.3`) | Returns `None` |
+| numeric scalars (`u32`, `f64`, etc.) | `main` (unreleased) | Returns an extraction error unless `default` is set |
+| `bool` | `main` (unreleased) | Returns an extraction error unless `default` is set |
+| `Option<T>` (numeric / `bool`) | `main` (unreleased) | Returns `None` |
+| `Vec<T>` | `main` (unreleased) | Returns an empty vector |
+| nested `Extract` struct | `main` (unreleased) | Extracts from the first matching sub-element or returns an error when missing |
+| `Option<Nested>` | `main` (unreleased) | Extracts from the first matching sub-element or returns `None` |
+| `Vec<Nested>` | `main` (unreleased) | Extracts one nested value per matching sub-element |
 
 Supported numeric scalars are `i8`, `i16`, `i32`, `i64`, `i128`, `isize`,
 `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, and `f64`. For `Option<T>`

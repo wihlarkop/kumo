@@ -63,7 +63,7 @@ while let Some(item) = stream.next().await {
 CrawlEngine::builder()
     .concurrency(8)
     .retry(3, Duration::from_millis(200))
-    .middleware(DefaultHeaders::new().user_agent("kumo/0.2"))
+    .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
     .pipeline(RequireFields::new(&["title", "url"]))
     .stream_buffer(50)
     .stream(MySpider)

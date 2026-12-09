@@ -91,7 +91,7 @@ impl Spider for MySpider {
 | `errors` | `u64` | Failed requests |
 | `duration` | `Duration` | Wall-clock crawl time |
 | `bytes_downloaded` | `u64` | Total response body bytes |
-| `timings` | `CrawlTimingStats` | Cumulative successful-request phase timings for middleware, fetch, parse, pipeline, and store work |
+| `timings` | `CrawlTimingStats` | Cumulative successful-request phase timings for middleware, fetch, parse, pipeline, and store work (`main` / unreleased) |
 | `interrupted` | `bool` | `true` if stopped by Ctrl+C |
 | `error_kinds` | `BTreeMap<String, u64>` | Permanent failures grouped by stable `KumoErrorKind` label |
 | `stop_reason` | `Option<StopReason>` | Why the crawl stopped |
@@ -153,7 +153,7 @@ std::fs::write("crawl-report.json", report.to_json_string_pretty())?;
 | `error_rate()` | Failed requests divided by completed and failed requests |
 | `success_rate()` | Completed requests divided by completed and failed requests |
 | `retry_exhaustion_rate()` | Retry-exhausted requests divided by retry attempts |
-| `retry_summary()` | Retry attempts, exhausted retries, retry pressure, exhaustion, and exhausted-failure rates |
+| `retry_summary()` | Retry attempts, exhausted retries, retry pressure, exhaustion, and exhausted-failure rates (`main` / unreleased) |
 
 Report JSON uses stable snake_case field names. `duration` is exported as
 `duration_ms` and `duration_secs`, derived helper values are exported as fields
