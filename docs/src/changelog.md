@@ -14,6 +14,12 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 
 ### Unreleased
 
+- Migrated the optional `stealth` feature from yanked `wreq 5.3.0` and
+  `GPL-3.0` `wreq-util 2.2.6` to `wreq 0.16.5` and `wreq-util 0.2.1`
+  (`Apache-2.0`), preserving public `StealthProfile` / `StealthHttpFetcher`
+  APIs and Kumo's core Rust `1.94` MSRV while introducing an optional
+  `stealth`-only minimum of Rust `1.98` (pending final verification) for the
+  next release boundary.
 - Expanded `otel` production metrics from final-report-only request counters to
   live crawl counters for scheduled, deduped, skipped, completed, retried,
   retry-exhausted, robots-blocked, failed, scraped-item, and dropped-item

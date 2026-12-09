@@ -47,7 +47,7 @@ xpath    = ["dep:sxd-xpath", "dep:sxd-document", "dep:sxd_html"]
 
 # Fetchers
 browser = ["dep:chromiumoxide"]
-stealth = ["dep:wreq", "dep:wreq-util"]       # TLS/HTTP2 fingerprint spoofing; requires cmake + nasm
+stealth = ["dep:wreq", "dep:wreq-util"]       # TLS/HTTP2 fingerprint spoofing; requires cmake + nasm and Rust >= 1.98
 
 # Frontiers
 persistence    = []                      # FileFrontier - survives restarts
@@ -139,15 +139,17 @@ sxd_html     = { version = "0.1.2",  optional = true }
 # Optional - browser fetcher
 chromiumoxide = { version = "0.9.1", optional = true }
 
-# Optional - stealth fetcher (TLS/HTTP2 fingerprint spoofing via BoringSSL)
-wreq = { version = "5.3.0", default-features = false, optional = true, features = [
+# Optional - stealth fetcher (TLS/HTTP2 fingerprint spoofing via BoringSSL; requires Rust >= 1.98)
+wreq = { version = "0.16.5", default-features = false, optional = true, features = [
   "brotli",
   "cookies",
   "deflate",
   "gzip",
+  "tokio-rt",
+  "webpki-roots",
   "zstd",
 ] }
-wreq-util = { version = "2.2.6", optional = true }
+wreq-util = { version = "0.2.1", optional = true }
 
 # Optional - LLM extraction
 schemars = { version = "1.2.1", optional = true, features = ["derive"] }

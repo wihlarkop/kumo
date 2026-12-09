@@ -1,7 +1,8 @@
 //! HTTP fetcher with TLS/HTTP2 fingerprint spoofing via [`wreq`].
 //!
-//! Requires the `stealth` feature flag. Building with `stealth` also requires
-//! cmake and NASM (for BoringSSL compilation) to be present on the system.
+//! Requires the `stealth` feature flag (optional MSRV: Rust 1.98+; core Kumo
+//! remains Rust 1.94). Building with `stealth` also requires cmake and NASM
+//! (for BoringSSL compilation) to be present on the system.
 //!
 //! [`wreq`]: https://crates.io/crates/wreq
 
@@ -14,8 +15,8 @@ use crate::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use wreq::{Client, Method};
-use wreq_util::Emulation;
+use wreq::{Client, Method, Proxy};
+use wreq_util::{Emulation, Profile};
 
 /// A browser profile for TLS + HTTP/2 fingerprint impersonation.
 ///
@@ -34,7 +35,7 @@ pub enum StealthProfile {
 }
 
 impl StealthProfile {
-    fn to_emulation(self) -> Emulation {
+    fn to_emulation(self) -> Profile {
         match self {
             Self::Chrome131 => Emulation::Chrome131,
             Self::Firefox128 => Emulation::Firefox128,
@@ -100,10 +101,12 @@ impl StealthHttpFetcher {
             }
         }
 
+        let proxy = Proxy::all(proxy_url.as_str())
+            .map_err(|e| KumoError::Browser(format!("stealth proxy: {e}")))?;
         let new_client = self
             .policy
             .wreq_builder(self.profile.to_emulation())
-            .proxy(proxy_url)
+            .proxy(proxy)
             .build()
             .map_err(|e| KumoError::Browser(format!("stealth proxy client: {e}")))?;
 
