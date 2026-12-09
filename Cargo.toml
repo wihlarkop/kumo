@@ -98,6 +98,9 @@ scraper = { version = "0.27.0", default-features = false, features = ["atomic"] 
 ego-tree = "0.11.0"
 regex   = "1.12.3"
 
+# XML parsing (sitemaps)
+quick-xml = { version = "0.41.0", default-features = false }
+
 # Deduplication
 bloomfilter = "3.0.1"
 
