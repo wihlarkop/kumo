@@ -243,3 +243,9 @@ harness = false
 name = "hot_path"
 harness = false
 
+# Development profiles (repository-scoped; ignored by downstream consumers)
+
+[profile.dev]
+# Keep file:line backtraces while trimming full type/variable debuginfo (e.g. Windows PDBs).
+# Inherited by [profile.test]; override locally with CARGO_PROFILE_DEV_DEBUG=full when needed.
+debug = "line-tables-only"
