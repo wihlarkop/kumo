@@ -320,7 +320,7 @@ fn parse_sitemap_document(body: &str) -> SitemapDocument {
             }
             Event::PI(ref pi) => {
                 state.saw_prolog_token = true;
-                if !validate_pi(pi.target(), pi.as_ref()) {
+                if !validate_pi(pi.target(), pi) {
                     return SitemapDocument::Invalid;
                 }
             }
@@ -391,7 +391,7 @@ fn validate_element(start: &BytesStart<'_>, xml_version: XmlVersion) -> bool {
 }
 
 fn validate_xml_decl(decl: &BytesDecl<'_>) -> Option<XmlVersion> {
-    let raw = decl.as_ref();
+    let raw: &[u8] = decl;
     if raw.contains(&b'<') {
         return None;
     }
@@ -427,7 +427,7 @@ fn validate_xml_decl(decl: &BytesDecl<'_>) -> Option<XmlVersion> {
                 stage = 2;
             }
             b"standalone" if matches!(stage, 1 | 2) => {
-                if !matches!(val.as_ref(), "yes" | "no") {
+                if !matches!(&*val, "yes" | "no") {
                     return None;
                 }
                 stage = 3;
