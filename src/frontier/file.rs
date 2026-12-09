@@ -24,8 +24,15 @@ fn system_time_to_ms(time: SystemTime) -> Option<u64> {
     u64::try_from(duration.as_millis()).ok()
 }
 
-fn system_time_from_ms(ms: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(ms)
+fn system_time_from_ms(ms: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+}
+
+fn compute_lease_expiration(now: SystemTime, ttl: Duration) -> Option<(u64, SystemTime)> {
+    let expires_at = now.checked_add(ttl)?;
+    let expires_at_ms = system_time_to_ms(expires_at)?;
+    let normalized_expires_at = system_time_from_ms(expires_at_ms)?;
+    Some((expires_at_ms, normalized_expires_at))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +53,8 @@ impl StoredFrontierLease {
 struct ActiveLease {
     id: FrontierLeaseId,
     request: FrontierRequest,
-    expires_at_ms: Option<u64>,
+    expires_at_ms: u64,
+    expires_at: SystemTime,
     delivery_count: u32,
 }
 
@@ -54,28 +62,28 @@ impl ActiveLease {
     fn new(
         id: FrontierLeaseId,
         request: FrontierRequest,
-        expires_at: Option<SystemTime>,
+        expires_at_ms: u64,
+        expires_at: SystemTime,
         delivery_count: u32,
     ) -> Self {
         Self {
             id,
             request,
-            expires_at_ms: expires_at.and_then(system_time_to_ms),
+            expires_at_ms,
+            expires_at,
             delivery_count,
         }
     }
 
     fn is_expired(&self, now: SystemTime) -> bool {
-        self.expires_at_ms
-            .map(system_time_from_ms)
-            .is_some_and(|expires_at| expires_at <= now)
+        self.expires_at <= now
     }
 
     fn to_frontier_lease(&self) -> FrontierLease {
         FrontierLease::new(
             self.id.clone(),
             self.request.clone(),
-            self.expires_at_ms.map(system_time_from_ms),
+            Some(self.expires_at),
             self.delivery_count,
         )
     }
@@ -84,7 +92,7 @@ impl ActiveLease {
         StoredFrontierLease {
             id: self.id.to_string(),
             request: StoredFrontierRequest::from(&self.request),
-            expires_at_ms: self.expires_at_ms,
+            expires_at_ms: Some(self.expires_at_ms),
             delivery_count: self.delivery_count,
         }
     }
@@ -452,10 +460,21 @@ impl Frontier for FileFrontier {
         let now = SystemTime::now();
         state.reclaim_expired_leases(now);
 
+        let Some((expires_at_ms, expires_at)) = compute_lease_expiration(now, ttl) else {
+            tracing::warn!(
+                target: crate::logging::target::CRAWL,
+                event = "frontier.file.lease_ttl_invalid",
+                dir = %self.dir.display(),
+                ttl_secs = ttl.as_secs(),
+                ttl_subsec_nanos = ttl.subsec_nanos(),
+                "cannot lease request: lease expiration cannot be represented as a finite millisecond timestamp"
+            );
+            return None;
+        };
+
         let request = state.queue.pop_front()?;
         let id = state.next_lease_id(now);
-        let expires_at = now.checked_add(ttl);
-        let active = ActiveLease::new(id, request, expires_at, 1);
+        let active = ActiveLease::new(id, request, expires_at_ms, expires_at, 1);
         let lease = active.to_frontier_lease();
 
         state.leases.push(active);
