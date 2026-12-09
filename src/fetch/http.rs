@@ -87,12 +87,9 @@ impl Fetcher for HttpFetcher {
         let status = res.status().as_u16();
         let headers = res.headers().clone();
 
-        // Decode as text for text/* and application/json; store raw bytes otherwise.
-        let is_text = super::is_text_content_type(
-            headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-        );
+        // Decode as text for text-based MIME types; store raw bytes for binary payloads.
+        let is_text =
+            super::is_text_content_type_header(headers.get(reqwest::header::CONTENT_TYPE));
 
         let body = if is_text {
             ResponseBody::Text(res.text().await.map_err(KumoError::Fetch)?)
