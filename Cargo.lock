@@ -1973,6 +1973,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "quick-xml",
  "rand 0.9.4",
  "redis",
  "regex",
