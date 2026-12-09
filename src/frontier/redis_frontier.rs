@@ -3,6 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rand::Rng;
 use redis::{AsyncCommands, Client};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,68 @@ use crate::{
 use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId};
 
 const REDIS_BATCH_LIMIT: usize = 128;
+
+// Atomically deduplicate and enqueue a pre-serialized ready member.
+//
+// Redis Lua scripts provide single-threaded isolation, not automatic rollback
+// after runtime errors. To guarantee a failed enqueue never leaves a newly
+// inserted dedup marker without corresponding queued work:
+// 1. Validate all arguments and key types before any mutation.
+// 2. Check `SISMEMBER` before mutating when deduplication is enabled.
+// 3. Perform the larger `ZADD` write before `SADD`.
+// 4. Wrap `SADD` in `redis.pcall`; if `SADD` fails, compensate with `ZREM` of
+//    the unique member and return the Redis error reply.
+const ENQUEUE_SCRIPT: &str = r#"
+local dont_filter = ARGV[1]
+if dont_filter ~= '0' and dont_filter ~= '1' then
+  return redis.error_reply('ERR invalid dont_filter flag')
+end
+
+local score = tonumber(ARGV[3])
+if not score or score ~= score or score == math.huge or score == -math.huge then
+  return redis.error_reply('ERR invalid priority score')
+end
+
+local member = ARGV[4]
+if not member or member == '' then
+  return redis.error_reply('ERR empty ready member')
+end
+
+local ready_type = redis.call('TYPE', KEYS[2]).ok
+if ready_type ~= 'none' and ready_type ~= 'zset' then
+  return redis.error_reply('WRONGTYPE ready_key is ' .. ready_type)
+end
+
+if dont_filter == '0' then
+  if KEYS[1] == KEYS[2] then
+    return redis.error_reply('ERR seen_key and ready_key must be distinct')
+  end
+
+  local seen_type = redis.call('TYPE', KEYS[1]).ok
+  if seen_type ~= 'none' and seen_type ~= 'set' then
+    return redis.error_reply('WRONGTYPE seen_key is ' .. seen_type)
+  end
+
+  if redis.call('SISMEMBER', KEYS[1], ARGV[2]) == 1 then
+    return 0
+  end
+end
+
+local zadd_res = redis.pcall('ZADD', KEYS[2], ARGV[3], member)
+if type(zadd_res) == 'table' and zadd_res.err then
+  return redis.error_reply(zadd_res.err)
+end
+
+if dont_filter == '0' then
+  local sadd_res = redis.pcall('SADD', KEYS[1], ARGV[2])
+  if type(sadd_res) == 'table' and sadd_res.err then
+    redis.pcall('ZREM', KEYS[2], member)
+    return redis.error_reply(sadd_res.err)
+  end
+end
+
+return 1
+"#;
 
 const LEASE_SCRIPT: &str = r#"
 local members = redis.call('ZRANGE', KEYS[1], 0, 0)
@@ -154,6 +217,39 @@ fn system_time_from_ms(ms: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms)
 }
 
+fn generate_worker_id() -> String {
+    format!("{:032x}", rand::rng().random::<u128>())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedisWriteFailure {
+    /// Redis explicitly rejected the command or failed before dispatch;
+    /// the write did not leave a newly inserted dedup marker without queued work.
+    Confirmed,
+    /// A transport I/O error, timeout, or connection drop occurred after
+    /// dispatch; Redis may have committed the atomic command or never received it.
+    AmbiguousNetwork,
+}
+
+impl RedisWriteFailure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed_failure",
+            Self::AmbiguousNetwork => "ambiguous_network_error",
+        }
+    }
+}
+
+fn classify_redis_write_error(err: &redis::RedisError) -> RedisWriteFailure {
+    if !err.is_connection_refusal()
+        && (err.is_io_error() || err.is_timeout() || err.is_connection_dropped())
+    {
+        RedisWriteFailure::AmbiguousNetwork
+    } else {
+        RedisWriteFailure::Confirmed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RedisDelayedRequest {
     id: String,
@@ -180,6 +276,24 @@ struct RedisLeaseValue {
 /// related keys from `queue_key` for delayed requests, in-progress leases,
 /// lease deadlines, delivery counts, and dead letters.
 ///
+/// Each `RedisFrontier` instance generates a random 128-bit worker identity
+/// included in ready, delayed, lease, reclaim, and legacy-migration IDs to
+/// prevent collisions across concurrent workers and processes.
+///
+/// Deduplicated enqueues (`push` / `push_request`) execute atomically via a
+/// Lua script that validates key types before mutation and writes the ready
+/// queue before the seen set, preventing a confirmed failure from marking a
+/// request seen without queuing it.
+///
+/// # Error-Reporting Limitations
+///
+/// Because [`Frontier::push`] and [`Frontier::push_request`] return `bool`,
+/// callers cannot distinguish a duplicate rejection from a confirmed Redis
+/// failure or an ambiguous network outcome; all non-confirmed outcomes return
+/// `false` and log structured warnings. Similarly, [`Frontier::push_force`]
+/// and [`Frontier::push_request_force`] return `()` and log failures instead
+/// of propagating a `Result`.
+///
 /// Supports both standard Redis (`redis://`) and TLS connections (`rediss://`).
 ///
 /// # Example
@@ -205,6 +319,7 @@ pub struct RedisFrontier {
     lease_deadlines_key: String,
     delivery_counts_key: String,
     dead_letters_key: String,
+    worker_id: String,
     sequence: AtomicU64,
 }
 
@@ -238,6 +353,7 @@ impl RedisFrontier {
             dead_letters_key: format!("{queue_key}:dead_letters"),
             queue_key,
             seen_key: seen_key.into(),
+            worker_id: generate_worker_id(),
             sequence: AtomicU64::new(0),
         })
     }
@@ -268,7 +384,7 @@ impl RedisFrontier {
 
     fn next_id(&self, prefix: &str) -> String {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{}-{sequence:020}", now_ms())
+        format!("{prefix}-{}-{sequence:020}-{}", now_ms(), self.worker_id)
     }
 
     fn serialize_request(queued: &FrontierRequest) -> Option<String> {
@@ -396,45 +512,110 @@ impl Frontier for RedisFrontier {
     }
 
     async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        let Ok(mut conn) = self.conn().await else {
-            return false;
-        };
-        let added: i64 = if request.dont_filter_enabled() {
-            1
-        } else {
-            conn.sadd(&self.seen_key, request.dedup_key())
-                .await
-                .unwrap_or(0)
-        };
-        if !request.dont_filter_enabled() && added == 0 {
-            return false;
-        }
-
+        // Serialize and build the ready member before touching Redis so local
+        // encoding errors never mutate Redis state.
         let queued = FrontierRequest::new(request, depth, 0);
         let Some(entry) = Self::serialize_request(&queued) else {
+            tracing::warn!(
+                url = queued.request().url(),
+                outcome = "confirmed_failure",
+                "redis frontier failed to serialize request before enqueue"
+            );
             return false;
         };
         let Some(member) = self.ready_member(entry) else {
+            tracing::warn!(
+                url = queued.request().url(),
+                outcome = "confirmed_failure",
+                "redis frontier failed to serialize ready member before enqueue"
+            );
             return false;
         };
-        let _: () = conn
-            .zadd(&self.ready_key, member, Self::priority_score(&queued))
-            .await
-            .unwrap_or(());
-        true
+
+        let dont_filter = queued.request().dont_filter_enabled();
+        let dedup_key = if dont_filter {
+            ""
+        } else {
+            queued.request().dedup_key()
+        };
+        let score = Self::priority_score(&queued);
+
+        let mut conn = match self.conn().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = "confirmed_failure",
+                    error = %err,
+                    "redis frontier could not acquire connection before enqueue"
+                );
+                return false;
+            }
+        };
+
+        // `Frontier::push_request` returns `bool`, so duplicates, confirmed
+        // Redis errors, and ambiguous network failures all return `false`;
+        // never return `true` unless Redis explicitly confirms enqueue (`1`).
+        let result: redis::RedisResult<i64> = redis::cmd("EVAL")
+            .arg(ENQUEUE_SCRIPT)
+            .arg(2)
+            .arg(&self.seen_key)
+            .arg(&self.ready_key)
+            .arg(if dont_filter { "1" } else { "0" })
+            .arg(dedup_key)
+            .arg(score)
+            .arg(member)
+            .query_async(&mut conn)
+            .await;
+
+        match result {
+            Ok(1) => true,
+            Ok(0) => false,
+            Ok(unexpected) => {
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = "confirmed_failure",
+                    reply = unexpected,
+                    "redis frontier enqueue script returned unexpected reply"
+                );
+                false
+            }
+            Err(err) => {
+                let outcome = classify_redis_write_error(&err);
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = outcome.as_str(),
+                    category = err.category(),
+                    code = err.code().unwrap_or("none"),
+                    error = %err,
+                    "redis frontier atomic enqueue failed"
+                );
+                false
+            }
+        }
     }
 
     async fn push_request_force(&self, queued: FrontierRequest) {
-        let Ok(mut conn) = self.conn().await else {
-            return;
-        };
+        // Serialize and prepare payloads before opening a Redis connection.
+        // `Frontier::push_request_force` returns `()`, so failures are logged
+        // rather than propagated to callers.
         let Some(entry) = Self::serialize_request(&queued) else {
+            tracing::warn!(
+                url = queued.request().url(),
+                outcome = "confirmed_failure",
+                "redis frontier failed to serialize request before forced enqueue"
+            );
             return;
         };
 
         let scheduled_at = queued.scheduled_at().and_then(system_time_to_ms);
-        if scheduled_at.is_some_and(|scheduled_at| scheduled_at > now_ms()) {
+        if let Some(score) = scheduled_at.filter(|&scheduled_at| scheduled_at > now_ms()) {
             let Some(ready_member) = self.ready_member(entry.clone()) else {
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = "confirmed_failure",
+                    "redis frontier failed to serialize ready member before delayed enqueue"
+                );
                 return;
             };
             let delayed = RedisDelayedRequest {
@@ -443,20 +624,73 @@ impl Frontier for RedisFrontier {
                 priority_score: Self::priority_score(&queued),
                 ready_member,
             };
-            if let (Some(score), Ok(member)) = (scheduled_at, serde_json::to_string(&delayed)) {
-                let _: () = conn
-                    .zadd(&self.delayed_key, member, score)
-                    .await
-                    .unwrap_or(());
+            let Ok(member) = serde_json::to_string(&delayed) else {
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = "confirmed_failure",
+                    "redis frontier failed to serialize delayed member before enqueue"
+                );
+                return;
+            };
+            let mut conn = match self.conn().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(
+                        url = queued.request().url(),
+                        outcome = "confirmed_failure",
+                        error = %err,
+                        "redis frontier could not acquire connection before delayed enqueue"
+                    );
+                    return;
+                }
+            };
+            let result: redis::RedisResult<()> = conn.zadd(&self.delayed_key, member, score).await;
+            if let Err(err) = result {
+                let outcome = classify_redis_write_error(&err);
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = outcome.as_str(),
+                    category = err.category(),
+                    code = err.code().unwrap_or("none"),
+                    error = %err,
+                    "redis frontier delayed forced enqueue failed"
+                );
             }
         } else {
             let Some(member) = self.ready_member(entry) else {
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = "confirmed_failure",
+                    "redis frontier failed to serialize ready member before forced enqueue"
+                );
                 return;
             };
-            let _: () = conn
+            let mut conn = match self.conn().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(
+                        url = queued.request().url(),
+                        outcome = "confirmed_failure",
+                        error = %err,
+                        "redis frontier could not acquire connection before forced enqueue"
+                    );
+                    return;
+                }
+            };
+            let result: redis::RedisResult<()> = conn
                 .zadd(&self.ready_key, member, Self::priority_score(&queued))
-                .await
-                .unwrap_or(());
+                .await;
+            if let Err(err) = result {
+                let outcome = classify_redis_write_error(&err);
+                tracing::warn!(
+                    url = queued.request().url(),
+                    outcome = outcome.as_str(),
+                    category = err.category(),
+                    code = err.code().unwrap_or("none"),
+                    error = %err,
+                    "redis frontier forced enqueue failed"
+                );
+            }
         }
     }
 
