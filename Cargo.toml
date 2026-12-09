@@ -30,7 +30,7 @@ exclude = [
 default = []
 
 # Database stores
-postgres = ["dep:sqlx", "sqlx/postgres"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/json"]
 sqlite   = ["dep:sqlx", "sqlx/sqlite"]
 mysql    = ["dep:sqlx", "sqlx/mysql"]
 
@@ -154,7 +154,7 @@ schemars = { version = "1.2.1", optional = true, features = ["derive"] }
 rig = { package = "rig-core", version = "0.37.0", optional = true }
 
 # Optional - database stores
-sqlx  = { version = "0.9.1", optional = true, features = ["runtime-tokio", "tls-rustls-ring", "json"] }
+sqlx  = { version = "0.9.1", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 redis = { version = "1.2.2", optional = true, default-features = false, features = ["tokio-rustls-comp"] }
 
 # Optional - cloud storage (S3, GCS, Azure Blob, local, memory via object_store)

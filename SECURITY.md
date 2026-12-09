@@ -27,10 +27,13 @@ Security-sensitive areas include request handling, redirects, proxy support,
 cache path generation, database stores, cloud storage, browser execution, and
 LLM-provider integrations.
 
-## Known Dependency Advisory
+## MySQL Authentication and RSA Advisory Status
 
-The optional `mysql` feature currently pulls in `rsa` through `sqlx-mysql`.
-RustSec advisory `RUSTSEC-2023-0071` has no fixed upgrade available upstream at
-the time of writing. The feature is disabled by default, and the advisory is
-tracked in `.cargo/audit.toml` so future audits still fail on other fixable
-issues.
+Kumo's optional `mysql` feature uses `sqlx 0.9.1` with `sqlx/mysql` (without
+upstream's opt-in `sqlx/mysql-rsa` feature), so the `rsa` crate and RustSec
+advisory `RUSTSEC-2023-0071` are not present in `Cargo.lock`.
+
+- `mysql_native_password`, `mysql_clear_password`, `caching_sha2_password`
+  over TLS or fast-auth, and `sha256_password` over TLS work without `rsa`.
+- Non-TLS plaintext full-authentication handshakes for `caching_sha2_password`
+  and `sha256_password` require TLS (recommended) or upstream `sqlx/mysql-rsa`.

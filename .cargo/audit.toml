@@ -1,7 +1,7 @@
 [advisories]
-ignore = [
-    # RUSTSEC-2023-0071 is pulled in by sqlx-mysql via rsa 0.9.x.
-    # RustSec currently lists no fixed upgrade. The MySQL store is optional
-    # and disabled by default; remove this ignore once sqlx ships a fix.
-    "RUSTSEC-2023-0071",
-]
+# No active advisory ignores.
+# Note: sqlx 0.9.1's `mysql` feature does not enable `rsa` by default
+# (upstream moved plaintext RSA auth behind opt-in `sqlx/mysql-rsa`; TLS
+# connections authenticate without RSA). Keeping this list empty ensures
+# `cargo audit` catches any future introduction of RUSTSEC-2023-0071.
+ignore = []
