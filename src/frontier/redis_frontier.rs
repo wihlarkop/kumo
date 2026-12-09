@@ -638,22 +638,34 @@ impl ConnectionCache {
             AcquireStep::Disconnected => {}
         }
 
-        let (attempt_id, tx) = {
+        enum WriteStep {
+            Ready(CachedConnection),
+            Wait(watch::Receiver<ReconnectOutcome>),
+            Lead {
+                attempt_id: u64,
+                tx: watch::Sender<ReconnectOutcome>,
+            },
+        }
+
+        let write_step = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             match Self::inspect_state(&guard.state) {
-                AcquireStep::Ready(cached) => return Ok(cached),
-                AcquireStep::Wait(rx) => {
-                    drop(guard);
-                    return Self::wait_for_reconnect(rx).await;
-                }
+                AcquireStep::Ready(cached) => WriteStep::Ready(cached),
+                AcquireStep::Wait(rx) => WriteStep::Wait(rx),
                 AcquireStep::Disconnected => {
                     let attempt_id = guard.next_attempt_id;
                     guard.next_attempt_id = guard.next_attempt_id.wrapping_add(1);
                     let (tx, rx) = watch::channel(None);
                     guard.state = SlotState::Connecting { attempt_id, rx };
-                    (attempt_id, tx)
+                    WriteStep::Lead { attempt_id, tx }
                 }
             }
+        };
+
+        let (attempt_id, tx) = match write_step {
+            WriteStep::Ready(cached) => return Ok(cached),
+            WriteStep::Wait(rx) => return Self::wait_for_reconnect(rx).await,
+            WriteStep::Lead { attempt_id, tx } => (attempt_id, tx),
         };
 
         let mut drop_guard = ReconnectGuard {
