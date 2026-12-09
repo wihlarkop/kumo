@@ -4,8 +4,14 @@ use std::{
 };
 
 use crate::{
-    error::KumoError, fetch::Fetcher, frontier::Frontier, logging::target, middleware::Middleware,
-    pipeline::Pipeline, spider::Spider, store::ItemStore,
+    error::KumoError,
+    fetch::Fetcher,
+    frontier::{Frontier, memory::DEFAULT_EXPECTED_URLS},
+    logging::target,
+    middleware::Middleware,
+    pipeline::Pipeline,
+    spider::Spider,
+    store::ItemStore,
 };
 
 use super::erased::{ErasedSpider, SpiderErased};
@@ -79,7 +85,7 @@ impl Default for CrawlEngine {
             retry_policy: crate::retry::RetryPolicy::new(0),
             politeness_policy: crate::scheduler::PolitenessPolicy::default(),
             fingerprint_policy: crate::scheduler::FingerprintPolicy::default(),
-            max_urls: 1_000_000,
+            max_urls: DEFAULT_EXPECTED_URLS,
             robots_ttl: Duration::from_secs(24 * 60 * 60),
             metrics_interval: None,
             stats_checkpoint: None,
@@ -330,21 +336,26 @@ impl CrawlEngine {
     }
 
     /// Expected number of unique URLs this crawl will visit (default: 1_000_000).
-    /// Used to size the Bloom filter for URL deduplication - set lower for small
-    /// crawls to save memory, higher for large crawls to reduce false-positive skips.
     ///
-    /// Passing `0` is normalized to `1` (with a warning log) so the default
-    /// in-memory frontier Bloom filter always receives a valid non-zero capacity.
+    /// This is a sizing hint for the default [`MemoryFrontier`](crate::frontier::MemoryFrontier)
+    /// deduplication Bloom filter (at a 0.1% target false-positive rate), not a
+    /// hard cap on crawled pages — use [`max_pages`](Self::max_pages) to stop
+    /// after a fixed page count. Set lower for small crawls to save memory, or
+    /// higher for large crawls so the filter does not exceed its target capacity
+    /// and experience an elevated false-positive skip rate.
+    ///
+    /// Passing `0` is normalized to the default `1_000_000` (with a warning log)
+    /// to avoid a zero-capacity Bloom filter panic without undersizing the filter.
     pub fn max_urls(mut self, n: usize) -> Self {
         if n == 0 {
             tracing::warn!(
                 target: target::CRAWL,
                 event = "crawl.invalid_max_urls",
                 requested = 0usize,
-                effective = 1usize,
-                "CrawlEngine::max_urls(0) is invalid; clamping expected URL capacity to 1."
+                effective = DEFAULT_EXPECTED_URLS,
+                "CrawlEngine::max_urls(0) is invalid; falling back to default expected URL capacity of 1_000_000."
             );
-            self.max_urls = 1;
+            self.max_urls = DEFAULT_EXPECTED_URLS;
         } else {
             self.max_urls = n;
         }

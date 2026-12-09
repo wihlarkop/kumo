@@ -37,8 +37,9 @@ impl StoreFailurePolicy {
 /// Configuration for Kumo's bounded asynchronous store writer.
 ///
 /// Zero `queue_capacity` or `batch_size` values are normalized to `1` both by
-/// [`StoreBufferConfig::new`] and when the buffered writer is initialized, so
-/// manually constructed struct literals cannot panic or stall batch flushing.
+/// [`StoreBufferConfig::new`] and when the buffered writer is initialized,
+/// preventing a zero-capacity `mpsc::channel(0)` panic or zero-sized batch
+/// threshold when a struct literal is constructed with `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreBufferConfig {
     /// Maximum number of accepted items waiting for the store writer (clamped to at least `1`).
