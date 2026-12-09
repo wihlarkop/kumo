@@ -1,5 +1,8 @@
 use super::Frontier;
-use crate::request::{CrawlRequest, FrontierRequest};
+use crate::{
+    logging::target,
+    request::{CrawlRequest, FrontierRequest},
+};
 use bloomfilter::Bloom;
 use std::{cmp::Ordering, collections::BinaryHeap};
 use tokio::sync::Mutex;
@@ -42,12 +45,27 @@ pub struct MemoryFrontier {
 impl MemoryFrontier {
     /// Create a frontier sized for `expected_urls` unique URLs at 0.1% false-positive rate.
     ///
+    /// Passing `0` is normalized to `1` (with a warning log) because the underlying
+    /// Bloom filter requires a non-zero item capacity.
+    ///
     /// **Note:** The Bloom filter used for deduplication can produce false positives.
     /// A small fraction (~0.1%) of unique URLs may be incorrectly treated as already-seen
     /// and silently skipped. For crawls that require 100% URL coverage, use
     /// [`FileFrontier`](crate::frontier::FileFrontier) (which stores exact URLs) or a
     /// custom `Frontier` implementation.
     pub fn new(expected_urls: usize) -> Self {
+        let expected_urls = if expected_urls == 0 {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "frontier.memory.invalid_expected_urls",
+                requested = 0usize,
+                effective = 1usize,
+                "MemoryFrontier::new(0) is invalid; clamping expected_urls to 1."
+            );
+            1
+        } else {
+            expected_urls
+        };
         Self {
             queue: Mutex::new(BinaryHeap::new()),
             seen: Mutex::new(

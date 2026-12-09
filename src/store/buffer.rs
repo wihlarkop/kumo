@@ -35,11 +35,15 @@ impl StoreFailurePolicy {
 }
 
 /// Configuration for Kumo's bounded asynchronous store writer.
+///
+/// Zero `queue_capacity` or `batch_size` values are normalized to `1` both by
+/// [`StoreBufferConfig::new`] and when the buffered writer is initialized, so
+/// manually constructed struct literals cannot panic or stall batch flushing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreBufferConfig {
-    /// Maximum number of accepted items waiting for the store writer.
+    /// Maximum number of accepted items waiting for the store writer (clamped to at least `1`).
     pub queue_capacity: usize,
-    /// Maximum number of items written per `ItemStore::store_many` call.
+    /// Maximum number of items written per `ItemStore::store_many` call (clamped to at least `1`).
     pub batch_size: usize,
     /// Behavior after the background writer observes a store error.
     pub failure_policy: StoreFailurePolicy,
@@ -61,6 +65,38 @@ impl StoreBufferConfig {
     pub fn failure_policy(mut self, policy: StoreFailurePolicy) -> Self {
         self.failure_policy = policy;
         self
+    }
+
+    fn normalized(self) -> Self {
+        let queue_capacity = if self.queue_capacity == 0 {
+            tracing::warn!(
+                target: target::ITEM,
+                event = "store.buffer.invalid_queue_capacity",
+                requested = 0usize,
+                effective = 1usize,
+                "StoreBufferConfig.queue_capacity of 0 is invalid; clamping queue_capacity to 1."
+            );
+            1
+        } else {
+            self.queue_capacity
+        };
+        let batch_size = if self.batch_size == 0 {
+            tracing::warn!(
+                target: target::ITEM,
+                event = "store.buffer.invalid_batch_size",
+                requested = 0usize,
+                effective = 1usize,
+                "StoreBufferConfig.batch_size of 0 is invalid; clamping batch_size to 1."
+            );
+            1
+        } else {
+            self.batch_size
+        };
+        Self {
+            queue_capacity,
+            batch_size,
+            failure_policy: self.failure_policy,
+        }
     }
 }
 
@@ -154,6 +190,7 @@ pub(crate) struct BufferedStore {
 
 impl BufferedStore {
     pub(crate) fn new(inner: Arc<dyn ItemStore>, config: StoreBufferConfig) -> Self {
+        let config = config.normalized();
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let counters = Arc::new(StoreBufferCounters::default());
         tokio::spawn(store_worker(inner, rx, config, counters.clone()));
