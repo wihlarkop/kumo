@@ -1,6 +1,6 @@
 # OpenTelemetry
 
-The `otel` feature exports kumo traces and production metrics to any
+The `otel` feature exports kumo trace spans in published `kumo 0.5.0` (and live production metrics on unreleased `main`) to any
 OpenTelemetry-compatible backend via OTLP/gRPC - Jaeger, Grafana Tempo,
 Datadog, Honeycomb, and others.
 

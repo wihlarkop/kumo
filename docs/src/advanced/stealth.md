@@ -2,15 +2,9 @@
 
 The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, which spoofs TLS fingerprints and HTTP/2 settings to mimic real browsers. Combined with `BrowserConfig::stealth()`, it also patches JavaScript APIs (navigator, plugins, webGL) that bot-detection systems probe.
 
-!!! warning "Toolchain & MSRV requirement"
-    Core Kumo supports Rust **1.94** (`rust-version = "1.94"`). On `main` (for
-    the next release), enabling the optional `stealth` feature targets Rust
-    **1.98 or newer** (pending final verification) because `wreq 0.16.5` and
-    `wreq-util 0.2.1` declare `rust-version = "1.98"`. Cargo's package-level
-    `rust-version` cannot express a feature-specific MSRV, so downstream
-    consumers enabling `stealth` on `main` must build with Rust 1.98+.
-    Published `kumo 0.5.0` on crates.io still locks legacy yanked `wreq 5.3.0`
-    and `GPL-3.0` `wreq-util 2.2.6`.
+!!! warning "Toolchain, MSRV, & published `0.5.0` yanked dependency notice"
+    - **Core vs. `stealth` MSRV:** Core Kumo declares `rust-version = "1.94"` (isolated downstream MSRV verification is pending final QA under [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136)). On `main` (unreleased), enabling the optional `stealth` feature targets **Rust 1.98 or newer** (pending final isolated verification) because `wreq 0.16.5` and `wreq-util 0.2.1` declare `rust-version = "1.98"`. Cargo's package-level `rust-version` cannot express a feature-specific MSRV, so downstream consumers enabling `stealth` on `main` must use Rust 1.98+.
+    - **Published `kumo 0.5.0` vs. `main` (`Cargo.toml` vs. `Cargo.lock`):** In published `kumo 0.5.0` (`kumo-v0.5.0`), the manifest specifies `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"` (and the `kumo-v0.5.0` repository `Cargo.lock` locked `wreq 5.3.0` and `GPL-3.0` `wreq-util 2.2.6`). All compatible `wreq 5.x` and `wreq-util 2.x` releases are now **yanked** on crates.io. Because [Cargo's dependency resolver refuses to select yanked versions](https://doc.rust-lang.org/cargo/reference/resolver.html#yanked-versions) unless they are already pinned in an existing `Cargo.lock`, a fresh downstream project cannot resolve `kumo = { version = "0.5", features = ["stealth"] }` from crates.io.
 
 !!! warning "Build requirements"
     The `stealth` feature compiles BoringSSL (`btls-sys`) from source. You need **cmake** and **nasm** on your build machine:
@@ -19,31 +13,33 @@ The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, wh
     - macOS: `brew install cmake nasm`
     - Windows: install via [cmake.org](https://cmake.org/download/) and [nasm.us](https://www.nasm.us/)
 
-!!! note "Optional dependency status"
-    Kumo's `stealth` feature uses `wreq 0.16.5` (`Apache-2.0`) for TLS/HTTP2
-    browser fingerprint emulation and `wreq-util 0.2.1` (`Apache-2.0`) for named
-    browser profiles such as Chrome 131, Firefox 128, Safari 18, and Edge 127.
-    Keep `stealth` behind an explicit feature flag and prefer the standard HTTP
-    or browser fetchers unless you specifically need TLS fingerprint emulation.
+!!! note "Optional dependency status (`main`)"
+    On `main` (unreleased), Kumo's `stealth` feature uses non-yanked `wreq = "^0.16.5"` (`0.16.5` in `Cargo.lock`, `Apache-2.0`) for TLS/HTTP2 browser fingerprint emulation and `wreq-util = "^0.2.1"` (`0.2.1` in `Cargo.lock`, `Apache-2.0`) for named browser profiles such as Chrome 131, Firefox 128, Safari 18, and Edge 127. Keep `stealth` behind an explicit feature flag and prefer the standard HTTP or browser fetchers unless you specifically need TLS fingerprint emulation.
 
-## Installation
+## Installation _(unreleased `main` / source checkout)_
+
+Because published `kumo 0.5.0` requires yanked `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"`, fresh downstream installations cannot enable `features = ["stealth"]` from crates.io `0.5.0` (only pre-existing lockfiles that already pinned those versions before they were yanked can continue using them).
+
+Until a new crates.io release is published after stabilization QA, `stealth` requires working in a local checkout of `main` (for example `cargo run --example stealth --features stealth`) or pinning a verified `main` git revision on **Rust 1.98+** (isolated downstream consumer verification is tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and pending final QA):
 
 ```toml
-kumo = { version = "0.5", features = ["stealth"] }
+# Unreleased main (requires Rust >= 1.98, cmake, and nasm; pending downstream QA):
+[dependencies]
+kumo = { git = "https://github.com/wihlarkop/kumo", rev = "009c149fd7490d4cb7056ed968c66b6147ab47a8", features = ["stealth"] }
 ```
 
 ## Migration Notes
 
 Kumo 0.3.14 migrated the optional `stealth` fetcher from `rquest` to `wreq`
-because the previously locked `rquest` version was yanked, and the next release
-migrates `stealth` from the legacy yanked `wreq 5.3.0` / `GPL-3.0`
-`wreq-util 2.2.6` pair to `wreq 0.16.5` / `wreq-util 0.2.1` (`Apache-2.0`). The
+because the previously locked `rquest` version was yanked, and `main` (unreleased)
+migrates `stealth` from the legacy yanked `wreq ^5.3.0` / `GPL-3.0`
+`wreq-util ^2.2.6` requirements to non-yanked `wreq ^0.16.5` / `wreq-util ^0.2.1` (`Apache-2.0`). The
 public Kumo API is unchanged: keep using `StealthHttpFetcher`, `StealthProfile`,
 or `CrawlEngine::builder().stealth(...)` as before. Runtime TLS/HTTP2
 fingerprints come from `wreq` and `wreq-util`, so validate stealth behavior
 against your target sites after upgrading. Downstream consumers enabling
-`stealth` must use Rust 1.98 or newer while core Kumo continues to target Rust
-1.94.
+`stealth` on `main` must use Rust 1.98 or newer while core Kumo continues to declare
+`rust-version = "1.94"`.
 
 ## HTTP-Level Stealth
 

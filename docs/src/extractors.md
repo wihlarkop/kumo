@@ -87,10 +87,15 @@ Use for JSON API responses where CSS/XPath would be meaningless.
 
 ## `#[derive(Extract)]`
 
-Requires `features = ["derive"]`. Generates CSS-based extraction boilerplate from field annotations.
+Requires `features = ["derive"]` (plus direct `async-trait` and `serde` dependencies, and `serde_json` if using `llm_fallback`, until [#161](https://github.com/wihlarkop/kumo/issues/161) is resolved). Generates CSS-based extraction boilerplate from field annotations.
 
 ```toml
+[dependencies]
 kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+# Required when using #[extract(llm_fallback = "...")] until #161 is resolved:
+# serde_json = "1"
 ```
 
 ```rust

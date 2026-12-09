@@ -172,7 +172,7 @@ transaction.
 
 Requires `features = ["cloud"]`. For specific providers, also enable `cloud-s3`, `cloud-gcs`, or `cloud-azure`.
 
-`CloudStore` wraps any [`object_store`](https://docs.rs/object_store) backend — S3, GCS, Azure Blob, local filesystem, or in-memory (`object_store 0.13.2` in published `kumo 0.5.0`; `object_store 0.14.2` on `main`). You configure the backend yourself and pass it in as `Arc<dyn ObjectStore>`, so kumo has no hardcoded cloud logic.
+`CloudStore` wraps any [`object_store`](https://docs.rs/object_store) backend — S3, GCS, Azure Blob, local filesystem, or in-memory (`object_store = "^0.13.2"` in published `kumo 0.5.0`; `object_store = "^0.14.2"` on `main`). Because you construct the backend (`LocalFileSystem`, `AmazonS3Builder`, `GoogleCloudStorageBuilder`, `MicrosoftAzureBuilder`) in your own crate and pass it in as `Arc<dyn ObjectStore>`, add a matching direct `object_store` dependency to your `Cargo.toml` (`"0.13"` for published `kumo 0.5.0`, or `"0.14"` when building against `main`).
 
 Items are buffered in memory during the crawl and written as a single object on completion.
 
@@ -187,17 +187,27 @@ Items are buffered in memory during the crawl and written as a single object on 
 | In-memory (testing) | `cloud` | `InMemory` | none |
 
 ```toml
-# base — enables LocalFileSystem + InMemory backends
+# Published kumo 0.5.0 uses object_store 0.13 (main uses object_store 0.14):
+
+# base — LocalFileSystem + InMemory backends
+[dependencies]
 kumo = { version = "0.5", features = ["cloud"] }
+object_store = "0.13"
 
 # S3
+[dependencies]
 kumo = { version = "0.5", features = ["cloud-s3"] }
+object_store = { version = "0.13", features = ["aws"] }
 
 # GCS
+[dependencies]
 kumo = { version = "0.5", features = ["cloud-gcs"] }
+object_store = { version = "0.13", features = ["gcp"] }
 
 # Azure Blob
+[dependencies]
 kumo = { version = "0.5", features = ["cloud-azure"] }
+object_store = { version = "0.13", features = ["azure"] }
 ```
 
 ### Local filesystem (dev / CI)

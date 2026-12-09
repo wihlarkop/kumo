@@ -58,7 +58,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-Core `kumo` requires Rust **1.94+**. See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV notes, and the difference between published `kumo 0.5.0` and unreleased `main` changes.
+Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV notes, and the difference between published `kumo 0.5.0` and unreleased `main` changes.
 
 ## 30-Second Example
 

@@ -92,9 +92,11 @@ kumo = { version = "0.5", features = ["derive"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+# Required when using #[extract(llm_fallback = "...")] until #161 is resolved:
+# serde_json = "1"
 ```
 
-> **MSRV & version notes:** Core `kumo` requires Rust **1.94+** (`rust-version = "1.94"`). On `main` (unreleased), the optional `stealth` feature targets Rust **1.98+** (`wreq 0.16.5` / `wreq-util 0.2.1`, pending final verification; published `kumo 0.5.0` still locks legacy yanked `wreq 5.3.0` / `GPL-3.0` `wreq-util 2.2.6`). Published `kumo-derive 0.1.3` supports `String` and `Option<String>` fields (numeric/boolean scalars, `Vec<T>`, and nested structs on `main` are unreleased, and `kumo-derive` MSRV/macro-hygiene fixes are tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)). See [Getting Started](https://kumo.wihlarkop.com/getting-started/) and [Feature Flags](https://kumo.wihlarkop.com/feature-flags/) for details.
+> **MSRV, `stealth`, & version notes:** Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer smoke and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA). In published `kumo 0.5.0`, the optional `stealth` feature requires `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"` (locked at `5.3.0` and `GPL-3.0` `2.2.6` in the `kumo-v0.5.0` repository `Cargo.lock`); because all compatible `wreq 5.x` and `wreq-util 2.x` releases are yanked on crates.io, Cargo's resolver will not select them in a fresh downstream `Cargo.lock` (only pre-existing lockfiles already pinning those versions can resolve them). On `main` (unreleased), `stealth` uses non-yanked `wreq = "^0.16.5"` (`0.16.5` in `Cargo.lock`) and `wreq-util = "^0.2.1"` (`0.2.1` in `Cargo.lock`, `Apache-2.0`) and targets Rust **1.98+** (pending final downstream/MSRV verification). Published `kumo-derive 0.1.3` supports `String` and `Option<String>` fields (numeric/boolean scalars, `Vec<T>`, and nested structs on `main` are unreleased, and `kumo-derive` MSRV/macro-hygiene fixes are tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)). See [Getting Started](https://kumo.wihlarkop.com/getting-started/) and [Feature Flags](https://kumo.wihlarkop.com/feature-flags/) for details.
 
 ## Quick Start
 
