@@ -1,5 +1,8 @@
 use super::Frontier;
-use crate::request::{CrawlRequest, FrontierRequest};
+use crate::{
+    logging::target,
+    request::{CrawlRequest, FrontierRequest},
+};
 use bloomfilter::Bloom;
 use std::{cmp::Ordering, collections::BinaryHeap};
 use tokio::sync::Mutex;
@@ -33,6 +36,9 @@ impl Ord for MemoryQueueEntry {
     }
 }
 
+/// Default expected unique URL capacity used to size [`MemoryFrontier`]'s Bloom filter.
+pub(crate) const DEFAULT_EXPECTED_URLS: usize = 1_000_000;
+
 /// In-memory frontier: a priority queue + Bloom filter for O(1) URL deduplication.
 pub struct MemoryFrontier {
     queue: Mutex<BinaryHeap<MemoryQueueEntry>>,
@@ -40,14 +46,34 @@ pub struct MemoryFrontier {
 }
 
 impl MemoryFrontier {
-    /// Create a frontier sized for `expected_urls` unique URLs at 0.1% false-positive rate.
+    /// Create a frontier sized for `expected_urls` unique URLs at a 0.1% target
+    /// false-positive rate.
     ///
-    /// **Note:** The Bloom filter used for deduplication can produce false positives.
-    /// A small fraction (~0.1%) of unique URLs may be incorrectly treated as already-seen
-    /// and silently skipped. For crawls that require 100% URL coverage, use
-    /// [`FileFrontier`](crate::frontier::FileFrontier) (which stores exact URLs) or a
-    /// custom `Frontier` implementation.
+    /// `expected_urls` is a Bloom filter sizing hint, not a hard limit on how
+    /// many pages the crawl may visit (use [`CrawlEngine::max_pages`](crate::engine::CrawlEngine::max_pages)
+    /// to cap crawled pages). Passing `0` is normalized to the default
+    /// `1_000_000` capacity (with a warning log) to prevent a zero-capacity
+    /// Bloom filter initialization panic without creating an undersized filter.
+    ///
+    /// **Note:** The 0.1% false-positive target applies up to the configured
+    /// `expected_urls` capacity; inserting more unique URLs than `expected_urls`
+    /// increases the false-positive rate as the fixed-size filter saturates,
+    /// causing additional unseen URLs to be skipped. For crawls that require
+    /// 100% URL coverage, use [`FileFrontier`](crate::frontier::FileFrontier)
+    /// (which stores exact URLs) or a custom `Frontier` implementation.
     pub fn new(expected_urls: usize) -> Self {
+        let expected_urls = if expected_urls == 0 {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "frontier.memory.invalid_expected_urls",
+                requested = 0usize,
+                effective = DEFAULT_EXPECTED_URLS,
+                "MemoryFrontier::new(0) is invalid; falling back to default expected_urls of 1_000_000."
+            );
+            DEFAULT_EXPECTED_URLS
+        } else {
+            expected_urls
+        };
         Self {
             queue: Mutex::new(BinaryHeap::new()),
             seen: Mutex::new(
@@ -60,7 +86,7 @@ impl MemoryFrontier {
 
 impl Default for MemoryFrontier {
     fn default() -> Self {
-        Self::new(1_000_000)
+        Self::new(DEFAULT_EXPECTED_URLS)
     }
 }
 

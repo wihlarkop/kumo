@@ -4,8 +4,14 @@ use std::{
 };
 
 use crate::{
-    error::KumoError, fetch::Fetcher, frontier::Frontier, logging::target, middleware::Middleware,
-    pipeline::Pipeline, spider::Spider, store::ItemStore,
+    error::KumoError,
+    fetch::Fetcher,
+    frontier::{Frontier, memory::DEFAULT_EXPECTED_URLS},
+    logging::target,
+    middleware::Middleware,
+    pipeline::Pipeline,
+    spider::Spider,
+    store::ItemStore,
 };
 
 use super::erased::{ErasedSpider, SpiderErased};
@@ -79,7 +85,7 @@ impl Default for CrawlEngine {
             retry_policy: crate::retry::RetryPolicy::new(0),
             politeness_policy: crate::scheduler::PolitenessPolicy::default(),
             fingerprint_policy: crate::scheduler::FingerprintPolicy::default(),
-            max_urls: 1_000_000,
+            max_urls: DEFAULT_EXPECTED_URLS,
             robots_ttl: Duration::from_secs(24 * 60 * 60),
             metrics_interval: None,
             stats_checkpoint: None,
@@ -165,6 +171,8 @@ impl CrawlEngine {
     /// backpressure instead of unbounded memory growth. `batch_size` controls
     /// how many queued items are passed to `ItemStore::store_many` at once.
     ///
+    /// Passing `0` for `queue_capacity` or `batch_size` is clamped to `1`.
+    ///
     /// Defaults keep direct store writes. Call this only when you want the
     /// crawler to decouple parsing from slower item persistence.
     pub fn store_buffer(mut self, queue_capacity: usize, batch_size: usize) -> Self {
@@ -179,7 +187,9 @@ impl CrawlEngine {
     ///
     /// Use this when you want to make the store failure policy explicit. The
     /// default policy is [`StoreFailurePolicy::Abort`], which preserves store
-    /// errors instead of silently dropping accepted items.
+    /// errors instead of silently dropping accepted items. Zero `queue_capacity`
+    /// or `batch_size` values in `config` are clamped to `1` when the buffer is
+    /// constructed.
     ///
     /// [`StoreFailurePolicy::Abort`]: crate::store::StoreFailurePolicy::Abort
     pub fn store_buffer_config(mut self, config: crate::store::StoreBufferConfig) -> Self {
@@ -326,10 +336,29 @@ impl CrawlEngine {
     }
 
     /// Expected number of unique URLs this crawl will visit (default: 1_000_000).
-    /// Used to size the Bloom filter for URL deduplication - set lower for small
-    /// crawls to save memory, higher for large crawls to reduce false-positive skips.
+    ///
+    /// This is a sizing hint for the default [`MemoryFrontier`](crate::frontier::MemoryFrontier)
+    /// deduplication Bloom filter (at a 0.1% target false-positive rate), not a
+    /// hard cap on crawled pages — use [`max_pages`](Self::max_pages) to stop
+    /// after a fixed page count. Set lower for small crawls to save memory, or
+    /// higher for large crawls so the filter does not exceed its target capacity
+    /// and experience an elevated false-positive skip rate.
+    ///
+    /// Passing `0` is normalized to the default `1_000_000` (with a warning log)
+    /// to avoid a zero-capacity Bloom filter panic without undersizing the filter.
     pub fn max_urls(mut self, n: usize) -> Self {
-        self.max_urls = n;
+        if n == 0 {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.invalid_max_urls",
+                requested = 0usize,
+                effective = DEFAULT_EXPECTED_URLS,
+                "CrawlEngine::max_urls(0) is invalid; falling back to default expected URL capacity of 1_000_000."
+            );
+            self.max_urls = DEFAULT_EXPECTED_URLS;
+        } else {
+            self.max_urls = n;
+        }
         self
     }
 
@@ -474,8 +503,22 @@ impl CrawlEngine {
     ///
     /// When the buffer is full the crawl pauses until the consumer reads more
     /// items - this is the natural backpressure mechanism. Default: `100`.
+    ///
+    /// Passing `0` is normalized to `1` (with a warning log) because bounded
+    /// stream channels require a capacity of at least `1`.
     pub fn stream_buffer(mut self, n: usize) -> Self {
-        self.stream_buffer = n;
+        if n == 0 {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.invalid_stream_buffer",
+                requested = 0usize,
+                effective = 1usize,
+                "CrawlEngine::stream_buffer(0) is invalid; clamping stream buffer capacity to 1."
+            );
+            self.stream_buffer = 1;
+        } else {
+            self.stream_buffer = n;
+        }
         self
     }
 
