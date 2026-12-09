@@ -87,7 +87,7 @@ impl Fetcher for HttpFetcher {
         let status = res.status().as_u16();
         let headers = res.headers().clone();
 
-        // Decode as text for text/* and application/json; store raw bytes otherwise.
+        // Decode text-based MIME types as UTF-8; store raw bytes otherwise.
         let is_text = super::is_text_content_type(
             headers
                 .get(reqwest::header::CONTENT_TYPE)
