@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    error::KumoError, fetch::Fetcher, frontier::Frontier, middleware::Middleware,
+    error::KumoError, fetch::Fetcher, frontier::Frontier, logging::target, middleware::Middleware,
     pipeline::Pipeline, spider::Spider, store::ItemStore,
 };
 
@@ -114,8 +114,23 @@ impl CrawlEngine {
         Self::default()
     }
 
+    /// Set the maximum number of concurrent in-flight requests across the engine (default: 8).
+    ///
+    /// Passing `0` is normalized to `1` (with a warning log) so the crawl can always make forward
+    /// progress.
     pub fn concurrency(mut self, n: usize) -> Self {
-        self.concurrency = n;
+        if n == 0 {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.invalid_concurrency",
+                requested = 0usize,
+                effective = 1usize,
+                "CrawlEngine::concurrency(0) is invalid; clamping global concurrency to 1."
+            );
+            self.concurrency = 1;
+        } else {
+            self.concurrency = n;
+        }
         self
     }
 
