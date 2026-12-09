@@ -41,6 +41,44 @@ cargo run --example books
 
 See [`examples/README.md`](examples/README.md) for the full list.
 
+## Development Build Footprint & Debugging
+
+The workspace root `Cargo.toml` sets `debug = "line-tables-only"` under `[profile.dev]` (which `[profile.test]` inherits by default). This preserves file-and-line panic backtraces and default incremental compilation (`incremental = true`), while omitting full type and local-variable debug metadata (such as large Windows MSVC `.pdb` files). `[profile.release]` and `[profile.bench]` are unchanged.
+
+> **Downstream consumers:** Cargo ignores `[profile.*]` settings in dependency crates. This profile applies only to developing and testing inside the Kumo workspace and does not control a downstream consumer's root workspace profiles.
+
+### Full Debugger Symbols (Local Override)
+
+Line tables support stack traces and file/line breakpoints, but interactive debuggers (`lldb`, `gdb`, WinDbg, CodeLLDB) cannot inspect local variables or rich type layouts without full debuginfo. Override per session without editing `Cargo.toml`:
+
+```powershell
+# PowerShell (session-scoped)
+$env:CARGO_PROFILE_DEV_DEBUG = "full"
+# For tests specifically (if needed alongside dev):
+$env:CARGO_PROFILE_TEST_DEBUG = "full"
+```
+
+```bash
+# Bash / zsh (single command)
+CARGO_PROFILE_DEV_DEBUG=full cargo test
+```
+
+Incremental compilation remains enabled by default for edit-rebuild speed. On constrained disks, you can opt out temporarily per session (`$env:CARGO_INCREMENTAL = "0"` in PowerShell or `CARGO_INCREMENTAL=0` in Bash/zsh).
+
+### Multi-Worktree Target Directory Strategy (Opt-In)
+
+By default, each Git worktree creates its own `target/` directory, duplicating compiled artifacts across checkouts. Rather than committing machine-specific paths to `.cargo/config.toml` or altering global Cargo settings, contributors working across multiple Kumo worktrees can opt into a Kumo-only shared target directory per shell session (for example on a secondary drive):
+
+```powershell
+# PowerShell (session-scoped; adjust drive/path for your machine)
+$env:CARGO_TARGET_DIR = "D:\cargo-target\kumo"
+```
+
+Tradeoffs to keep in mind:
+- **Reuse:** Worktrees sharing the same toolchain, profile flags, and `Cargo.lock` dependency versions reuse compiled dependency units.
+- **Lock contention:** Concurrent `cargo` commands (or `rust-analyzer` pointing at the same directory) serialize safely on Cargo's target directory lock.
+- **Invalidation & growth:** Branches with different `Cargo.lock` versions or feature combinations store separate unit hashes and still require occasional manual cleanup when disk space is tight.
+
 ## Pull Requests
 
 1. Fork the repo and create a branch from `main`
