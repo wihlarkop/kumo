@@ -134,6 +134,240 @@ async fn shutdown_periodic_tasks(
     *metrics_task = None;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseState {
+    /// Lease was acquired via `scheduler.poll_ready()` and no settlement
+    /// (`ack`, `release`, or `dead_letter`) has been attempted yet.
+    ConfirmedUnsettled,
+    /// A settlement operation (`ack`, `release`, or `dead_letter`) succeeded.
+    ConfirmedSettled,
+    /// A settlement operation was attempted and failed, leaving durable lease
+    /// state unknown (e.g., partial flush or dropped network reply). Must not
+    /// be blindly re-released during teardown.
+    UnknownOutcome,
+}
+
+struct TrackedRequest {
+    scheduled: ScheduledRequest,
+    domain_in_flight: bool,
+    lease_state: LeaseState,
+}
+
+impl TrackedRequest {
+    fn new(scheduled: ScheduledRequest) -> Self {
+        Self {
+            scheduled,
+            domain_in_flight: true,
+            lease_state: LeaseState::ConfirmedUnsettled,
+        }
+    }
+
+    fn scheduled(&self) -> &ScheduledRequest {
+        &self.scheduled
+    }
+
+    fn queued(&self) -> &FrontierRequest {
+        &self.scheduled.queued
+    }
+
+    async fn finish_domain_if_active(&mut self, scheduler: &CrawlScheduler) {
+        if self.domain_in_flight {
+            scheduler.finish(&self.scheduled.queued).await;
+            self.domain_in_flight = false;
+        }
+    }
+
+    async fn ack(&mut self, scheduler: &CrawlScheduler) -> Result<(), KumoError> {
+        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        // Transition to `UnknownOutcome` before awaiting so any settlement
+        // failure leaves the lease ineligible for blind re-release.
+        self.lease_state = LeaseState::UnknownOutcome;
+        scheduler.ack(&self.scheduled).await?;
+        self.lease_state = LeaseState::ConfirmedSettled;
+        Ok(())
+    }
+
+    async fn dead_letter(
+        &mut self,
+        scheduler: &CrawlScheduler,
+        reason: crate::frontier::DeadLetterReason,
+    ) -> Result<(), KumoError> {
+        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        self.lease_state = LeaseState::UnknownOutcome;
+        scheduler.dead_letter(&self.scheduled, reason).await?;
+        self.lease_state = LeaseState::ConfirmedSettled;
+        Ok(())
+    }
+
+    async fn release_if_unsettled(&mut self, scheduler: &CrawlScheduler) -> Result<(), KumoError> {
+        if self.lease_state != LeaseState::ConfirmedUnsettled {
+            return Ok(());
+        }
+        self.lease_state = LeaseState::UnknownOutcome;
+        scheduler.release(&self.scheduled).await?;
+        self.lease_state = LeaseState::ConfirmedSettled;
+        Ok(())
+    }
+}
+
+type TaskResult = (ScheduledRequest, Result<RequestTaskOutput, KumoError>);
+
+struct CrawlLoopState {
+    join_set: JoinSet<TaskResult>,
+    task_context: HashMap<tokio::task::Id, TrackedRequest>,
+    current_request: Option<TrackedRequest>,
+}
+
+impl CrawlLoopState {
+    fn new() -> Self {
+        Self {
+            join_set: JoinSet::new(),
+            task_context: HashMap::new(),
+            current_request: None,
+        }
+    }
+}
+
+async fn seed_crawl(
+    spider: &Arc<dyn ErasedSpider>,
+    scheduler: &CrawlScheduler,
+    observer: &crate::hooks::CrawlObserver,
+    stats: &mut CrawlStats,
+) -> Result<(), KumoError> {
+    let start_urls = spider.start_urls();
+    observer
+        .notify_with(|| crate::events::CrawlEvent::CrawlStarted {
+            spider: spider.name().to_string(),
+            spider_index: None,
+            start_urls: start_urls.len(),
+        })
+        .await?;
+    info!(
+        target: target::CRAWL,
+        event = event::CRAWL_START,
+        spider = spider.name(),
+        start_urls = start_urls.len(),
+        "crawl.start"
+    );
+    for url in start_urls {
+        let request = CrawlRequest::get(url.clone());
+        let domain = request.stats_domain().to_string();
+        if let Some(reason) = skip_reason(&request, 0, spider.as_ref()) {
+            observer
+                .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
+                    spider: spider.name().to_string(),
+                    spider_index: None,
+                    url,
+                    domain,
+                    depth: 0,
+                    reason,
+                })
+                .await?;
+            #[cfg(feature = "otel")]
+            crate::otel::record_request_skipped(
+                spider.name(),
+                None,
+                request.stats_domain(),
+                reason,
+            );
+            continue;
+        }
+        if scheduler.push_request(request, 0).await {
+            stats.record_scheduled(&domain);
+            #[cfg(feature = "otel")]
+            crate::otel::record_request_scheduled(spider.name(), None, &domain);
+            observer
+                .notify_with(|| crate::events::CrawlEvent::RequestScheduled {
+                    spider: spider.name().to_string(),
+                    spider_index: None,
+                    url,
+                    domain,
+                    depth: 0,
+                })
+                .await?;
+        } else {
+            stats.record_deduped(&domain);
+            #[cfg(feature = "otel")]
+            {
+                crate::otel::record_request_deduped(spider.name(), None, &domain);
+                crate::otel::record_request_skipped(
+                    spider.name(),
+                    None,
+                    &domain,
+                    crate::events::RequestSkipReason::Duplicate,
+                );
+            }
+            observer
+                .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
+                    spider: spider.name().to_string(),
+                    spider_index: None,
+                    url,
+                    domain,
+                    depth: 0,
+                    reason: crate::events::RequestSkipReason::Duplicate,
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn flush_scheduler_and_store(
+    scheduler: &CrawlScheduler,
+    store: &Arc<dyn ItemStore>,
+    spider_name: &str,
+    primary_error: Option<KumoError>,
+) -> Option<KumoError> {
+    let mut primary = primary_error;
+
+    if let Err(err) = scheduler.flush().await {
+        if primary.is_some() {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.teardown_scheduler_flush_failed",
+                spider = spider_name,
+                error = %err,
+                error_kind = err.kind().as_str(),
+                "scheduler.flush failed during error teardown"
+            );
+        } else {
+            primary = Some(err);
+        }
+    }
+
+    if let Err(err) = store.flush().await {
+        if primary.is_some() {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.teardown_store_flush_failed",
+                spider = spider_name,
+                error = %err,
+                error_kind = err.kind().as_str(),
+                "store.flush failed during teardown"
+            );
+        } else {
+            primary = Some(err);
+        }
+    }
+
+    primary
+}
+
+async fn close_spider_best_effort(spider: &Arc<dyn ErasedSpider>, stats: &CrawlStats) {
+    // On successful runs, close() errors are intentionally not propagated --
+    // the crawl and store flush completed successfully. On error teardown,
+    // close() still runs as best-effort cleanup while preserving the primary error.
+    if let Err(e) = spider.close(stats).await {
+        tracing::error!(
+            target: target::CRAWL,
+            event = event::SPIDER_CLOSE_FAILED,
+            spider = spider.name(),
+            error = %e,
+            "spider.close_failed"
+        );
+    }
+}
+
 struct CrawlLoopContext<'a> {
     start: std::time::Instant,
     budgets: &'a CrawlBudgets,
@@ -241,169 +475,117 @@ impl CrawlEngine {
 
         spider.open().await?;
 
-        let start_urls = spider.start_urls();
-        observer
-            .notify_with(|| crate::events::CrawlEvent::CrawlStarted {
-                spider: spider.name().to_string(),
-                spider_index: None,
-                start_urls: start_urls.len(),
-            })
-            .await?;
-        info!(
-            target: target::CRAWL,
-            event = event::CRAWL_START,
-            spider = spider.name(),
-            start_urls = start_urls.len(),
-            "crawl.start"
-        );
-        for url in start_urls {
-            let request = CrawlRequest::get(url.clone());
-            let domain = request.stats_domain().to_string();
-            if let Some(reason) = skip_reason(&request, 0, spider.as_ref()) {
-                observer
-                    .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
-                        spider: spider.name().to_string(),
-                        spider_index: None,
-                        url,
-                        domain,
-                        depth: 0,
-                        reason,
+        // All awaited error exits after `spider.open()` route through single-run
+        // teardown below (stopping periodic tasks, flushing scheduler and store
+        // independently, and closing the spider while preserving the primary error).
+        // Externally dropping the `run()` future cannot execute async cleanup on
+        // `Drop`; `PeriodicTask::drop` and `JoinSet::drop` only request task abort.
+        let mut metrics_task: Option<PeriodicTask> = None;
+        let mut checkpoint_task: Option<PeriodicTask> = None;
+
+        let crawl_result = match seed_crawl(&spider, &scheduler, &observer, &mut stats).await {
+            Ok(()) => {
+                // Spawn periodic metrics logger and checkpoint writer if configured.
+                let live_stats = Arc::new(tokio::sync::Mutex::new(CrawlStats::default()));
+                metrics_task = metrics_interval.map(|interval| {
+                    let live = live_stats.clone();
+                    PeriodicTask::spawn(move |mut cancel| async move {
+                        while wait_for_tick(&mut cancel, interval).await {
+                            let Some(s) = lock_live_stats(&mut cancel, &live).await else {
+                                break;
+                            };
+                            tracing::info!(
+                                target: target::CRAWL,
+                                event = event::CRAWL_METRICS,
+                                pages = s.pages_crawled,
+                                items = s.items_scraped,
+                                errors = s.errors,
+                                retries = s.retries,
+                                retry_exhausted = s.retry_exhausted,
+                                store_queued = s.store.queued,
+                                store_written = s.store.written,
+                                store_failed_writes = s.store.failed_writes,
+                                store_queue_full_waits = s.store.queue_full_waits,
+                                bytes = s.bytes_downloaded,
+                                elapsed_secs = s.duration.as_secs_f64(),
+                                "crawl.metrics"
+                            );
+                        }
                     })
-                    .await?;
-                #[cfg(feature = "otel")]
-                crate::otel::record_request_skipped(
-                    spider.name(),
-                    None,
-                    request.stats_domain(),
-                    reason,
-                );
-                continue;
+                });
+                checkpoint_task = stats_checkpoint.clone().map(|config| {
+                    let live = live_stats.clone();
+                    let checkpoint_start = start;
+                    PeriodicTask::spawn(move |mut cancel| async move {
+                        while wait_for_tick(&mut cancel, config.interval()).await {
+                            let Some(guard) = lock_live_stats(&mut cancel, &live).await else {
+                                break;
+                            };
+                            let mut stats = guard.clone();
+                            drop(guard);
+                            if *cancel.borrow() {
+                                break;
+                            }
+                            stats.duration = checkpoint_start.elapsed();
+                            if let Err(e) =
+                                crate::stats_checkpoint::write_stats_checkpoint(&config, stats)
+                                    .await
+                            {
+                                tracing::warn!(
+                                    target: target::CRAWL,
+                                    event = "crawl.stats_checkpoint_failed",
+                                    path = %config.path().display(),
+                                    error = %e,
+                                    "crawl.stats_checkpoint_failed"
+                                );
+                            }
+                        }
+                    })
+                });
+
+                run_crawl_loop(
+                    CrawlLoopContext {
+                        start,
+                        budgets: &budgets,
+                        live_stats_enabled,
+                        live_stats: &live_stats,
+                        observer: &observer,
+                        stream_cancelled: &stream_cancelled,
+                        spider: &spider,
+                        scheduler: &scheduler,
+                        store: &store,
+                        middleware: &middleware,
+                        pipelines: &pipelines,
+                        concurrency,
+                        retry_policy: &retry_policy,
+                        robots_cache: &robots_cache,
+                        client: &client,
+                        fetcher: &fetcher,
+                    },
+                    &mut stats,
+                )
+                .await
             }
-            if scheduler.push_request(request, 0).await {
-                stats.record_scheduled(&domain);
-                #[cfg(feature = "otel")]
-                crate::otel::record_request_scheduled(spider.name(), None, &domain);
-                observer
-                    .notify_with(|| crate::events::CrawlEvent::RequestScheduled {
-                        spider: spider.name().to_string(),
-                        spider_index: None,
-                        url,
-                        domain,
-                        depth: 0,
-                    })
-                    .await?;
-            } else {
-                stats.record_deduped(&domain);
-                #[cfg(feature = "otel")]
-                {
-                    crate::otel::record_request_deduped(spider.name(), None, &domain);
-                    crate::otel::record_request_skipped(
-                        spider.name(),
-                        None,
-                        &domain,
-                        crate::events::RequestSkipReason::Duplicate,
-                    );
-                }
-                observer
-                    .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
-                        spider: spider.name().to_string(),
-                        spider_index: None,
-                        url,
-                        domain,
-                        depth: 0,
-                        reason: crate::events::RequestSkipReason::Duplicate,
-                    })
-                    .await?;
-            }
-        }
+            Err(err) => Err(err),
+        };
 
-        // Spawn periodic metrics logger and checkpoint writer if configured.
-        let live_stats = Arc::new(tokio::sync::Mutex::new(CrawlStats::default()));
-        let mut metrics_task = metrics_interval.map(|interval| {
-            let live = live_stats.clone();
-            PeriodicTask::spawn(move |mut cancel| async move {
-                while wait_for_tick(&mut cancel, interval).await {
-                    let Some(s) = lock_live_stats(&mut cancel, &live).await else {
-                        break;
-                    };
-                    tracing::info!(
-                        target: target::CRAWL,
-                        event = event::CRAWL_METRICS,
-                        pages = s.pages_crawled,
-                        items = s.items_scraped,
-                        errors = s.errors,
-                        retries = s.retries,
-                        retry_exhausted = s.retry_exhausted,
-                        store_queued = s.store.queued,
-                        store_written = s.store.written,
-                        store_failed_writes = s.store.failed_writes,
-                        store_queue_full_waits = s.store.queue_full_waits,
-                        bytes = s.bytes_downloaded,
-                        elapsed_secs = s.duration.as_secs_f64(),
-                        "crawl.metrics"
-                    );
-                }
-            })
-        });
-        let mut checkpoint_task = stats_checkpoint.clone().map(|config| {
-            let live = live_stats.clone();
-            let checkpoint_start = start;
-            PeriodicTask::spawn(move |mut cancel| async move {
-                while wait_for_tick(&mut cancel, config.interval()).await {
-                    let Some(guard) = lock_live_stats(&mut cancel, &live).await else {
-                        break;
-                    };
-                    let mut stats = guard.clone();
-                    drop(guard);
-                    if *cancel.borrow() {
-                        break;
-                    }
-                    stats.duration = checkpoint_start.elapsed();
-                    if let Err(e) =
-                        crate::stats_checkpoint::write_stats_checkpoint(&config, stats).await
-                    {
-                        tracing::warn!(
-                            target: target::CRAWL,
-                            event = "crawl.stats_checkpoint_failed",
-                            path = %config.path().display(),
-                            error = %e,
-                            "crawl.stats_checkpoint_failed"
-                        );
-                    }
-                }
-            })
-        });
-
-        let crawl_result = run_crawl_loop(
-            CrawlLoopContext {
-                start,
-                budgets: &budgets,
-                live_stats_enabled,
-                live_stats: &live_stats,
-                observer: &observer,
-                stream_cancelled: &stream_cancelled,
-                spider: &spider,
-                scheduler: &scheduler,
-                store: &store,
-                middleware: &middleware,
-                pipelines: &pipelines,
-                concurrency,
-                retry_policy: &retry_policy,
-                robots_cache: &robots_cache,
-                client: &client,
-                fetcher: &fetcher,
-            },
-            &mut stats,
-        )
-        .await;
-
+        // Stop and join periodic writers before final checkpointing or returning,
+        // preserving Stage A ordering guarantees on both normal and error exits.
         shutdown_periodic_tasks(&mut metrics_task, &mut checkpoint_task).await;
-        crawl_result?;
+
+        let primary_error =
+            flush_scheduler_and_store(&scheduler, &store, spider.name(), crawl_result.err()).await;
 
         if let Some(buffered) = buffered_store {
             stats.store = buffered.stats();
         }
         stats.duration = start.elapsed();
+
+        if let Some(err) = primary_error {
+            close_spider_best_effort(&spider, &stats).await;
+            return Err(err);
+        }
+
         if stats.stop_reason.is_none() {
             stats.stop_reason = if stats.interrupted {
                 Some(crate::stats::StopReason::Interrupted)
@@ -411,21 +593,15 @@ impl CrawlEngine {
                 Some(crate::stats::StopReason::FrontierExhausted)
             };
         }
-        if let Some(config) = &stats_checkpoint {
-            crate::stats_checkpoint::write_stats_checkpoint(config, stats.clone()).await?;
-        }
 
-        // close() errors are intentionally not propagated â€” the crawl and store
-        // flush completed successfully. Cleanup failures are logged only.
-        if let Err(e) = spider.close(&stats).await {
-            tracing::error!(
-                target: target::CRAWL,
-                event = event::SPIDER_CLOSE_FAILED,
-                spider = spider.name(),
-                error = %e,
-                "spider.close_failed"
-            );
-        }
+        let checkpoint_result = if let Some(config) = &stats_checkpoint {
+            crate::stats_checkpoint::write_stats_checkpoint(config, stats.clone()).await
+        } else {
+            Ok(())
+        };
+
+        close_spider_best_effort(&spider, &stats).await;
+        checkpoint_result?;
 
         let rps = if stats.duration.as_secs_f64() > 0.0 {
             stats.pages_crawled as f64 / stats.duration.as_secs_f64()
@@ -479,11 +655,134 @@ impl CrawlEngine {
     }
 }
 
+async fn teardown_crawl_loop_on_error(
+    scheduler: &CrawlScheduler,
+    state: &mut CrawlLoopState,
+    spider_name: &str,
+) {
+    // 1. Stop all outstanding request tasks and wait until every task has
+    //    terminated before releasing eligible leases or flushing stores.
+    state.join_set.abort_all();
+
+    let mut to_release: Vec<TrackedRequest> = Vec::new();
+    let mut to_dead_letter: Vec<TrackedRequest> = Vec::new();
+
+    while let Some(joined) = state.join_set.join_next_with_id().await {
+        match joined {
+            Ok((task_id, (scheduled, _result))) => {
+                let mut tracked = state
+                    .task_context
+                    .remove(&task_id)
+                    .unwrap_or_else(|| TrackedRequest::new(scheduled));
+                tracked.finish_domain_if_active(scheduler).await;
+                to_release.push(tracked);
+            }
+            Err(join_err) => {
+                let is_panic = join_err.is_panic();
+                if let Some(mut tracked) = state.task_context.remove(&join_err.id()) {
+                    tracked.finish_domain_if_active(scheduler).await;
+                    if is_panic {
+                        error!(
+                            target: target::CRAWL,
+                            event = event::CRAWL_TASK_PANIC,
+                            spider = spider_name,
+                            error = %join_err,
+                            "crawl.task_panic"
+                        );
+                        to_dead_letter.push(tracked);
+                    } else {
+                        to_release.push(tracked);
+                    }
+                } else if is_panic {
+                    error!(
+                        target: target::CRAWL,
+                        event = event::CRAWL_TASK_PANIC,
+                        spider = spider_name,
+                        error = %join_err,
+                        "crawl.task_panic"
+                    );
+                }
+            }
+        }
+    }
+
+    // Defensive drain for any context entry not observed by join_set.
+    for (_, mut tracked) in state.task_context.drain() {
+        tracked.finish_domain_if_active(scheduler).await;
+        to_release.push(tracked);
+    }
+
+    // Account for any pre-dispatch or current joined request.
+    if let Some(mut tracked) = state.current_request.take() {
+        tracked.finish_domain_if_active(scheduler).await;
+        match tracked.lease_state {
+            LeaseState::ConfirmedUnsettled => to_release.push(tracked),
+            LeaseState::ConfirmedSettled => {}
+            LeaseState::UnknownOutcome => {
+                tracing::warn!(
+                    target: target::CRAWL,
+                    event = "crawl.teardown_lease_unknown",
+                    spider = spider_name,
+                    url = %tracked.queued().request.url(),
+                    "skipping lease release after failed settlement with unknown outcome"
+                );
+            }
+        }
+    }
+
+    // 2. Settle eligible leases after all tasks have stopped. Cleanup failures
+    //    are logged so one failed settlement never skips remaining cleanup or
+    //    masks the primary crawl error.
+    for mut tracked in to_dead_letter {
+        if let Err(err) = tracked
+            .dead_letter(scheduler, crate::frontier::DeadLetterReason::Failed)
+            .await
+        {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.teardown_dead_letter_failed",
+                spider = spider_name,
+                url = %tracked.queued().request.url(),
+                error = %err,
+                error_kind = err.kind().as_str(),
+                "failed to dead-letter panicked task during teardown"
+            );
+        }
+    }
+
+    for mut tracked in to_release {
+        if let Err(err) = tracked.release_if_unsettled(scheduler).await {
+            tracing::warn!(
+                target: target::CRAWL,
+                event = "crawl.teardown_release_failed",
+                spider = spider_name,
+                url = %tracked.queued().request.url(),
+                error = %err,
+                error_kind = err.kind().as_str(),
+                "failed to release lease during teardown"
+            );
+        }
+    }
+}
+
 async fn run_crawl_loop(
     ctx: CrawlLoopContext<'_>,
     stats: &mut CrawlStats,
 ) -> Result<(), KumoError> {
-    let CrawlLoopContext {
+    let mut state = CrawlLoopState::new();
+    let result = run_crawl_loop_body(&ctx, stats, &mut state).await;
+    if result.is_err() {
+        teardown_crawl_loop_on_error(ctx.scheduler, &mut state, ctx.spider.name()).await;
+    }
+    result
+}
+
+async fn run_crawl_loop_body(
+    ctx: &CrawlLoopContext<'_>,
+    stats: &mut CrawlStats,
+    state: &mut CrawlLoopState,
+) -> Result<(), KumoError> {
+    let &CrawlLoopContext {
         start,
         budgets,
         live_stats_enabled,
@@ -501,10 +800,6 @@ async fn run_crawl_loop(
         client,
         fetcher,
     } = ctx;
-
-    type TaskResult = (ScheduledRequest, Result<RequestTaskOutput, KumoError>);
-    let mut join_set: JoinSet<TaskResult> = JoinSet::new();
-    let mut task_context = HashMap::new();
 
     let shutdown = async {
         #[cfg(not(target_arch = "wasm32"))]
@@ -537,11 +832,13 @@ async fn run_crawl_loop(
 
         if !shutting_down {
             // Fill up to the concurrency limit.
-            while join_set.len() < concurrency {
+            while state.join_set.len() < concurrency {
                 match scheduler.poll_ready().await {
                     SchedulerPoll::Ready(queued) => {
-                        let scheduled = *queued;
-                        let queued = scheduled.queued.clone();
+                        debug_assert!(state.current_request.is_none());
+                        let tracked = TrackedRequest::new(*queued);
+                        let queued = tracked.queued().clone();
+                        state.current_request = Some(tracked);
                         // Check robots.txt before dispatching.
                         if let Some(cache) = robots_cache.as_ref()
                             && !cache.is_request_allowed(client, queued.request()).await
@@ -574,8 +871,11 @@ async fn run_crawl_loop(
                                 queued.request.stats_domain(),
                             );
                             update_live_stats(live_stats_enabled, live_stats, stats, start).await;
-                            scheduler.finish(&queued).await;
-                            scheduler.ack(&scheduled).await?;
+                            if let Some(current) = state.current_request.as_mut() {
+                                current.finish_domain_if_active(scheduler).await;
+                                current.ack(scheduler).await?;
+                            }
+                            state.current_request = None;
                             continue;
                         }
                         if let Some(cache) = robots_cache.as_ref()
@@ -598,22 +898,27 @@ async fn run_crawl_loop(
                             stream_cancelled: stream_cancelled.clone(),
                         };
 
-                        let task_scheduled = scheduled.clone();
-                        let task_id = join_set
+                        let tracked = state
+                            .current_request
+                            .take()
+                            .expect("pre-dispatch request tracked before spawn");
+                        let task_scheduled = tracked.scheduled().clone();
+                        let task_id = state
+                            .join_set
                             .spawn(async move {
                                 let result =
                                     process_request_once(&task_scheduled.queued, &ctx).await;
                                 (task_scheduled, result)
                             })
                             .id();
-                        task_context.insert(task_id, scheduled);
+                        state.task_context.insert(task_id, tracked);
                     }
                     SchedulerPoll::Pending(wait) => {
                         next_scheduler_wait =
                             Some(next_scheduler_wait.map_or(wait, |current| current.min(wait)));
                         break;
                     }
-                    // Frontier currently empty â€” tasks may still add URLs.
+                    // Frontier currently empty -- tasks may still add URLs.
                     SchedulerPoll::Empty => break,
                 }
             }
@@ -626,14 +931,23 @@ async fn run_crawl_loop(
             (None, None) => None,
         };
 
-        if join_set.is_empty() {
+        if state.join_set.is_empty() {
             if shutting_down {
                 break;
             }
             if scheduler.is_empty().await {
                 break;
             }
-            tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))).await;
+            let idle_wait = next_wake.unwrap_or(std::time::Duration::from_millis(10));
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    stats.interrupted = true;
+                    stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+                    break;
+                }
+                _ = tokio::time::sleep(idle_wait) => {}
+            }
             continue;
         }
 
@@ -650,12 +964,17 @@ async fn run_crawl_loop(
                 stats.interrupted = true;
                 stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
             }
-            result = join_set.join_next_with_id() => {
+            result = state.join_set.join_next_with_id() => {
                 match result {
                     Some(Ok((task_id, (scheduled, Ok(output))))) => {
-                        task_context.remove(&task_id);
-                        let queued = scheduled.queued.clone();
-                        scheduler.finish(&queued).await;
+                        let mut tracked = state
+                            .task_context
+                            .remove(&task_id)
+                            .unwrap_or_else(|| TrackedRequest::new(scheduled));
+                        let queued = tracked.queued().clone();
+                        tracked.finish_domain_if_active(scheduler).await;
+                        debug_assert!(state.current_request.is_none());
+                        state.current_request = Some(tracked);
                         stats.record_completed(queued.request.stats_domain());
                         stats.pages_crawled += 1;
                         stats.items_scraped += output.item_count;
@@ -764,15 +1083,22 @@ async fn run_crawl_loop(
                                 }
                             }
                         }
-                        scheduler.ack(&scheduled).await?;
+                        if let Some(current) = state.current_request.as_mut() {
+                            current.ack(scheduler).await?;
+                        }
+                        state.current_request = None;
                     }
                     Some(Ok((task_id, (scheduled, Err(e))))) => {
-                        task_context.remove(&task_id);
-                        let queued = scheduled.queued.clone();
-                        scheduler.finish(&queued).await;
+                        let mut tracked = state
+                            .task_context
+                            .remove(&task_id)
+                            .unwrap_or_else(|| TrackedRequest::new(scheduled));
+                        let queued = tracked.queued().clone();
+                        tracked.finish_domain_if_active(scheduler).await;
+                        debug_assert!(state.current_request.is_none());
+                        state.current_request = Some(tracked);
                         let url = queued.request.url();
                         if e.kind() == crate::error::KumoErrorKind::Hook {
-                            scheduler.release(&scheduled).await?;
                             return Err(e);
                         }
                         // Notify all middleware of the permanent failure.
@@ -832,7 +1158,10 @@ async fn run_crawl_loop(
                                     .scheduled_after(delay),
                                 )
                                 .await;
-                            scheduler.ack(&scheduled).await?;
+                            if let Some(current) = state.current_request.as_mut() {
+                                current.ack(scheduler).await?;
+                            }
+                            state.current_request = None;
                             continue;
                         }
 
@@ -881,7 +1210,6 @@ async fn run_crawl_loop(
                                     error_kind = e.kind().as_str(),
                                     "crawl.abort"
                                 );
-                                scheduler.release(&scheduled).await?;
                                 return Err(e);
                             }
                             ErrorPolicy::Retry(max) if queued.retry_count < max => {
@@ -927,12 +1255,17 @@ async fn run_crawl_loop(
                                         start,
                                     )
                                     .await;
-                                    scheduler.push_request_force(FrontierRequest::new(
-                                        queued.request.clone(),
-                                        queued.depth,
-                                        queued.retry_count + 1,
-                                    )).await;
-                                    scheduler.ack(&scheduled).await?;
+                                    scheduler
+                                        .push_request_force(FrontierRequest::new(
+                                            queued.request.clone(),
+                                            queued.depth,
+                                            queued.retry_count + 1,
+                                        ))
+                                        .await;
+                                    if let Some(current) = state.current_request.as_mut() {
+                                        current.ack(scheduler).await?;
+                                    }
+                                    state.current_request = None;
                                     continue;
                                 }
                             }
@@ -983,27 +1316,35 @@ async fn run_crawl_loop(
                                 );
                             }
                         }
-                        if retry_exhausted_recorded {
-                            scheduler
-                                .dead_letter(
-                                    &scheduled,
-                                    crate::frontier::DeadLetterReason::RetryExhausted,
-                                )
-                                .await?;
-                        } else {
-                            scheduler.ack(&scheduled).await?;
+                        if let Some(current) = state.current_request.as_mut() {
+                            if retry_exhausted_recorded {
+                                current
+                                    .dead_letter(
+                                        scheduler,
+                                        crate::frontier::DeadLetterReason::RetryExhausted,
+                                    )
+                                    .await?;
+                            } else {
+                                current.ack(scheduler).await?;
+                            }
                         }
+                        state.current_request = None;
                     }
                     Some(Err(join_err)) => {
-                        if let Some(scheduled) = task_context.remove(&join_err.id()) {
-                            let queued = scheduled.queued.clone();
-                            scheduler.finish(&queued).await;
-                            scheduler
-                                .dead_letter(
-                                    &scheduled,
-                                    crate::frontier::DeadLetterReason::Failed,
-                                )
-                                .await?;
+                        if let Some(mut tracked) = state.task_context.remove(&join_err.id()) {
+                            let queued = tracked.queued().clone();
+                            tracked.finish_domain_if_active(scheduler).await;
+                            debug_assert!(state.current_request.is_none());
+                            state.current_request = Some(tracked);
+                            if let Some(current) = state.current_request.as_mut() {
+                                current
+                                    .dead_letter(
+                                        scheduler,
+                                        crate::frontier::DeadLetterReason::Failed,
+                                    )
+                                    .await?;
+                            }
+                            state.current_request = None;
                             stats.record_error(queued.request.stats_domain());
                             #[cfg(feature = "otel")]
                             crate::otel::record_request_failed(
@@ -1054,14 +1395,12 @@ async fn run_crawl_loop(
                     None => break,
                 }
 
-                if shutting_down && join_set.is_empty() {
+                if shutting_down && state.join_set.is_empty() {
                     break;
                 }
             }
         }
     }
 
-    scheduler.flush().await?;
-    store.flush().await?;
     Ok(())
 }
