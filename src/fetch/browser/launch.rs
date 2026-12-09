@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use chromiumoxide::browser::{Browser, BrowserConfig as CdpBrowserConfig};
-use futures::StreamExt;
 use tokio::sync::Semaphore;
+use tokio_stream::StreamExt;
 
 use super::{BrowserConfig, BrowserFetcher};
 use crate::error::KumoError;

@@ -46,7 +46,7 @@ jsonpath = ["dep:jsonpath-rust"]
 xpath    = ["dep:sxd-xpath", "dep:sxd-document", "dep:sxd_html"]
 
 # Fetchers
-browser = ["dep:chromiumoxide", "dep:futures"]
+browser = ["dep:chromiumoxide"]
 stealth = ["dep:wreq", "dep:wreq-util"]       # TLS/HTTP2 fingerprint spoofing; requires cmake + nasm
 
 # Frontiers
@@ -62,6 +62,7 @@ otel = [
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
+    "dep:tracing-subscriber",
 ]
 
 # Cloud storage (backend-agnostic via object_store)
@@ -75,14 +76,7 @@ cloud-azure = ["cloud", "object_store/azure"]
 [dependencies]
 
 # Async runtime
-tokio = { version = "1.52.3", features = [
-  "rt-multi-thread",
-  "sync",
-  "time",
-  "signal",
-  "macros",
-  "net",
-] }
+tokio = { version = "1.52.3", features = ["rt", "sync", "time", "macros"] }
 tokio-stream = "0.1"
 async-trait = "0.1.89"
 
@@ -93,7 +87,6 @@ reqwest = { version = "0.13.4", default-features = false, features = [
     "gzip",
     "brotli",
     "deflate",
-    "json",
     "cookies",
 ] }
 url     = "2.5.9"
@@ -101,7 +94,7 @@ bytes   = "1.11.1"
 httpdate = "1.0.3"
 
 # HTML parsing & scraping
-scraper = { version = "0.27.0", features = ["atomic"] }
+scraper = { version = "0.27.0", default-features = false, features = ["atomic"] }
 ego-tree = "0.11.0"
 regex   = "1.12.3"
 
@@ -119,17 +112,17 @@ thiserror = "2.0.18"
 rand = "0.9"
 
 # Logging & tracing
-tracing            = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing            = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", optional = true, features = ["env-filter"] }
 
 # Optional - OpenTelemetry OTLP export
 opentelemetry         = { version = "0.32", optional = true }
 opentelemetry_sdk     = { version = "0.32", optional = true, features = ["rt-tokio"] }
-opentelemetry-otlp    = { version = "0.32", optional = true, features = ["grpc-tonic"] }
+opentelemetry-otlp    = { version = "0.32", optional = true, default-features = false, features = ["grpc-tonic", "trace", "metrics"] }
 tracing-opentelemetry = { version = "0.33", optional = true }
 
 # Rate limiting
-governor = "0.10.4"
+governor = { version = "0.10.4", default-features = false, features = ["std"] }
 
 # Robots.txt
 texting_robots = "0.2.2"
@@ -145,7 +138,6 @@ sxd_html     = { version = "0.1.2",  optional = true }
 
 # Optional - browser fetcher
 chromiumoxide = { version = "0.9.1", optional = true }
-futures       = { version = "0.3.32", optional = true, default-features = false, features = ["std"] }
 
 # Optional - stealth fetcher (TLS/HTTP2 fingerprint spoofing via BoringSSL)
 wreq = { version = "5.3.0", default-features = false, optional = true, features = [
@@ -163,17 +155,22 @@ rig = { package = "rig-core", version = "0.37.0", optional = true }
 
 # Optional - database stores
 sqlx  = { version = "0.9.1", optional = true, features = ["runtime-tokio", "tls-rustls-ring", "json"] }
-redis = { version = "1.2.2", optional = true, features = ["tokio-rustls-comp"] }
+redis = { version = "1.2.2", optional = true, default-features = false, features = ["tokio-rustls-comp"] }
 
 # Optional - cloud storage (S3, GCS, Azure Blob, local, memory via object_store)
 object_store = { version = "0.13.2", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.52.3", features = ["signal"] }
 
 # Dev dependencies
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["async_tokio"] }
-mockito  = "1.7.2"
+mockito  = { version = "1.7.2", default-features = false }
 tempfile = "3.27.0"
+tokio    = { version = "1.52.3", features = ["rt-multi-thread"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 trybuild = { version = "1.0.116", features = ["diff"] }
 
 # Examples
