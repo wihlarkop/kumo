@@ -166,19 +166,34 @@ fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, std::fs::File), Kumo
     }
 }
 
-/// Atomically replace `path` with `contents` via a newly created temporary file,
-/// `sync_all`, and a single `std::fs::rename` call.
+/// Replace `path` with `contents` via a newly created same-directory temporary
+/// file, `sync_all`, and a single `std::fs::rename` call.
 ///
-/// Both Unix (`rename(2)`) and Windows (`MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING` and `FileRenameInfoEx` fallback in `std`)
-/// replace an existing regular file without a user-space delete-then-rename
-/// window. If writing, syncing, or renaming fails, any existing destination at
-/// `path` is preserved untouched and only the temporary file created by this
-/// call is removed. Pre-existing stale `*.tmp` files are ignored on load and
-/// left untouched.
+/// # Failure and Durability Semantics
+/// - **Pre-rename failure (`create_new`, `write_all`, or `tmp.sync_all`):**
+///   `path` has not been touched, so any existing destination file remains
+///   intact. Cleanup of the newly created temporary file is best-effort
+///   (`let _ = std::fs::remove_file(&tmp_path)` ignores removal errors).
+/// - **Rename failure (`std::fs::rename(&tmp_path, path)`):**
+///   `atomic_write` never calls `remove_file(path)` before or after rename.
+///   On both Unix (`rename(2)`) and Windows (`MoveFileExW` with
+///   `MOVEFILE_REPLACE_EXISTING` and `FileRenameInfoEx` fallback in `std`),
+///   replacement behavior and preservation of an existing destination on
+///   rename failure are governed by the underlying OS and filesystem
+///   (and are not guaranteed across non-POSIX, network, or cross-mount
+///   filesystems). Temporary file cleanup on rename failure is likewise
+///   best-effort.
+/// - **Post-rename parent-directory sync (`sync_parent_dir(path)`):**
+///   Runs *after* `std::fs::rename` has already succeeded. On Unix, if opening
+///   or syncing the parent directory fails, `atomic_write` returns `Err` even
+///   though the new file is already visible at `path`, leaving its power-loss
+///   durability uncertain. On Windows and other non-Unix targets,
+///   `sync_parent_dir` is currently a no-op.
 ///
-/// Note: Per-file atomic replacement does not make multi-file `flush_to_disk`
-/// snapshots crash-atomic across `queue.json`, `leases.json`,
+/// Pre-existing stale `*.tmp` files are ignored on load and left untouched.
+/// This helper does not guarantee unconditional atomicity across all
+/// filesystems, complete power-loss durability, or crash-atomic multi-file
+/// `flush_to_disk` snapshots across `queue.json`, `leases.json`,
 /// `dead_letters.json`, and `seen.json`.
 fn atomic_write(path: &Path, contents: &str) -> Result<(), KumoError> {
     let (tmp_path, mut tmp) = create_unique_temp_file(path)?;
@@ -287,11 +302,13 @@ impl FrontierState {
 /// In-memory deduplication, queue, lease, dead-letter, and flush snapshot
 /// operations are serialized under a single lock so concurrent operations and
 /// snapshots never observe torn in-memory state. Each individual file update
-/// replaces its target via a synced temporary file and a single
-/// `std::fs::rename` without deleting the destination first, while
-/// `flush_to_disk` still writes the four JSON files sequentially. Per-file
-/// atomic replacement therefore does not provide crash-atomic multi-file
-/// persistence.
+/// writes and syncs a newly created temporary file before a single
+/// `std::fs::rename` call (without deleting the destination first), followed by
+/// a Unix parent-directory sync (`sync_parent_dir` is currently a no-op on
+/// Windows). Because `flush_to_disk` writes the four JSON files sequentially
+/// and replacement/durability guarantees depend on the underlying OS and
+/// filesystem, this does not provide unconditional cross-filesystem atomicity,
+/// complete power-loss durability, or crash-atomic multi-file persistence.
 ///
 /// The state is flushed every `flush_every` pushes (default: 100) and on lease
 /// lifecycle transitions. Remaining unflushed state is also written when the
@@ -336,8 +353,12 @@ impl FileFrontier {
     /// Open a frontier backed by `dir`. If state files exist they are loaded
     /// automatically (resume); otherwise a fresh frontier is created.
     ///
-    /// Uses exact URL storage for deduplication — unlike [`MemoryFrontier`](crate::frontier::MemoryFrontier),
-    /// there are no false positives; every unique URL will be visited exactly once.
+    /// Uses an exact `HashSet` alongside the in-memory Bloom filter for
+    /// enqueue deduplication — unlike [`MemoryFrontier`](crate::frontier::MemoryFrontier),
+    /// deduplication checks have no Bloom false positives. Exact enqueue
+    /// deduplication does not guarantee that every unique URL is visited or
+    /// delivered exactly once (for example across retries, `dont_filter`
+    /// requests, lease expiration/recovery, or interrupted multi-file flushes).
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, KumoError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(|e| KumoError::store("create frontier dir", e))?;
