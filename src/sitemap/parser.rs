@@ -1,6 +1,7 @@
 use quick_xml::{
+    XmlVersion,
     escape::resolve_xml_entity,
-    events::{BytesRef, BytesStart, Event},
+    events::{BytesDecl, BytesRef, BytesStart, Event, attributes::Attributes},
     name::{Namespace, ResolveResult},
     reader::NsReader,
 };
@@ -70,7 +71,8 @@ struct SitemapParserState {
     root_kind: Option<RootKind>,
     root_ns: Option<Vec<u8>>,
     root_closed: bool,
-    saw_decl: bool,
+    saw_prolog_token: bool,
+    xml_version: XmlVersion,
     stack: Vec<Frame>,
     url_entries: Vec<SitemapEntry>,
     sitemap_locs: Vec<String>,
@@ -86,7 +88,8 @@ impl SitemapParserState {
             root_kind: None,
             root_ns: None,
             root_closed: false,
-            saw_decl: false,
+            saw_prolog_token: false,
+            xml_version: XmlVersion::Implicit1_0,
             stack: Vec::with_capacity(4),
             url_entries: Vec::new(),
             sitemap_locs: Vec::new(),
@@ -104,7 +107,8 @@ impl SitemapParserState {
     }
 
     fn handle_start(&mut self, e: &BytesStart<'_>, ns: &ResolveResult<'_>) -> bool {
-        if !validate_attributes(e) {
+        self.saw_prolog_token = true;
+        if !validate_element(e, self.xml_version) {
             return false;
         }
 
@@ -160,7 +164,8 @@ impl SitemapParserState {
     }
 
     fn handle_empty(&mut self, e: &BytesStart<'_>, ns: &ResolveResult<'_>) -> bool {
-        if !validate_attributes(e) {
+        self.saw_prolog_token = true;
+        if !validate_element(e, self.xml_version) {
             return false;
         }
 
@@ -226,6 +231,10 @@ impl SitemapParserState {
     }
 
     fn handle_text(&mut self, text: &str) -> bool {
+        self.saw_prolog_token = true;
+        if !text.chars().all(is_valid_xml_char) {
+            return false;
+        }
         if self.stack.is_empty() {
             return is_xml_whitespace(text);
         }
@@ -236,7 +245,8 @@ impl SitemapParserState {
     }
 
     fn handle_cdata(&mut self, text: &str) -> bool {
-        if self.stack.is_empty() {
+        self.saw_prolog_token = true;
+        if self.stack.is_empty() || !text.chars().all(is_valid_xml_char) {
             return false;
         }
         if matches!(self.stack.last(), Some(Frame::Field(_))) && !self.field_corrupted {
@@ -246,6 +256,7 @@ impl SitemapParserState {
     }
 
     fn handle_general_ref(&mut self, reference: &BytesRef<'_>) -> bool {
+        self.saw_prolog_token = true;
         if self.stack.is_empty() {
             return false;
         }
@@ -275,6 +286,7 @@ impl SitemapParserState {
 
 fn parse_sitemap_document(body: &str) -> SitemapDocument {
     let mut reader = NsReader::from_str(body);
+    reader.config_mut().enable_all_checks(true);
     let mut state = SitemapParserState::new();
 
     loop {
@@ -284,16 +296,34 @@ fn parse_sitemap_document(body: &str) -> SitemapDocument {
 
         match event {
             Event::Decl(ref decl) => {
-                if state.saw_decl || state.root_kind.is_some() || decl.xml_version().is_err() {
+                if state.saw_prolog_token || state.root_kind.is_some() {
                     return SitemapDocument::Invalid;
                 }
-                state.saw_decl = true;
+                let Some(version) = validate_xml_decl(decl) else {
+                    return SitemapDocument::Invalid;
+                };
+                state.xml_version = version;
+                state.saw_prolog_token = true;
             }
             Event::DocType(_) => {
                 // Reject DTDs and entity declarations safely without external resolution.
                 return SitemapDocument::Invalid;
             }
-            Event::Comment(_) | Event::PI(_) => {}
+            Event::Comment(ref comment) => {
+                state.saw_prolog_token = true;
+                let Ok(text) = comment.decode() else {
+                    return SitemapDocument::Invalid;
+                };
+                if !text.chars().all(is_valid_xml_char) {
+                    return SitemapDocument::Invalid;
+                }
+            }
+            Event::PI(ref pi) => {
+                state.saw_prolog_token = true;
+                if !validate_pi(pi.target(), pi.as_ref()) {
+                    return SitemapDocument::Invalid;
+                }
+            }
             Event::Start(ref e) => {
                 if !state.handle_start(e, &ns) {
                     return SitemapDocument::Invalid;
@@ -335,8 +365,107 @@ fn parse_sitemap_document(body: &str) -> SitemapDocument {
     }
 }
 
-fn validate_attributes(start: &BytesStart<'_>) -> bool {
-    start.attributes().all(|attr| attr.is_ok())
+fn validate_element(start: &BytesStart<'_>, xml_version: XmlVersion) -> bool {
+    if !is_valid_xml_name_bytes(start.name().as_ref()) {
+        return false;
+    }
+
+    let decoder = start.decoder();
+    for attr in start.attributes() {
+        let Ok(attr) = attr else {
+            return false;
+        };
+        if !is_valid_xml_name_bytes(attr.key.as_ref()) || attr.value.contains(&b'<') {
+            return false;
+        }
+        let Ok(normalized) =
+            attr.decoded_and_normalized_value_with(xml_version, decoder, 1, resolve_xml_entity)
+        else {
+            return false;
+        };
+        if !normalized.chars().all(is_valid_xml_char) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_xml_decl(decl: &BytesDecl<'_>) -> Option<XmlVersion> {
+    let raw = decl.as_ref();
+    if raw.contains(&b'<') {
+        return None;
+    }
+    let decl_str = std::str::from_utf8(raw).ok()?;
+    if !decl_str.chars().all(is_valid_xml_char) {
+        return None;
+    }
+
+    let version = decl.xml_version().ok()?;
+    let mut stage = 0u8;
+    for attr in Attributes::new(decl_str, 3) {
+        let attr = attr.ok()?;
+        if !is_valid_xml_name_bytes(attr.key.as_ref())
+            || attr.value.contains(&b'<')
+            || attr.value.contains(&b'&')
+        {
+            return None;
+        }
+        let val = attr
+            .normalized_value_with(version, 1, resolve_xml_entity)
+            .ok()?;
+        if !val.chars().all(is_valid_xml_char) {
+            return None;
+        }
+        match attr.key.as_ref() {
+            b"version" if stage == 0 => {
+                stage = 1;
+            }
+            b"encoding" if stage == 1 => {
+                if !is_valid_xml_encoding_name(&val) {
+                    return None;
+                }
+                stage = 2;
+            }
+            b"standalone" if matches!(stage, 1 | 2) => {
+                if !matches!(val.as_ref(), "yes" | "no") {
+                    return None;
+                }
+                stage = 3;
+            }
+            _ => return None,
+        }
+    }
+
+    (stage >= 1).then_some(version)
+}
+
+fn validate_pi(target: &[u8], raw: &[u8]) -> bool {
+    if target.eq_ignore_ascii_case(b"xml") || !is_valid_xml_name_bytes(target) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    text.chars().all(is_valid_xml_char)
+}
+
+fn is_valid_xml_name_bytes(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !s.is_empty()
+        && !bytes
+            .iter()
+            .any(|&b| matches!(b, b'<' | b'>' | b'&' | b'"' | b'\''))
+        && s.chars().all(is_valid_xml_char)
+}
+
+fn is_valid_xml_encoding_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
 }
 
 fn resolve_root_element(
