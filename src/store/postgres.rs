@@ -2,6 +2,14 @@ use super::ItemStore;
 use crate::error::KumoError;
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, PgPool};
+use std::sync::Arc;
+
+/// PostgreSQL extended-query `Parse` (`param_types_len`) and `Bind` (`num_params`)
+/// protocol counts are unsigned 16-bit integers in SQLx 0.9.1 (`u16::MAX = 65_535`).
+///
+/// Note: individual statement SQL/payload size remains bounded separately by
+/// PostgreSQL's 32-bit wire message framing and per-value `i32::MAX` limits.
+const MAX_BIND_PARAMS: usize = u16::MAX as usize;
 
 pub struct PostgresStore {
     pool: PgPool,
@@ -68,6 +76,19 @@ impl PostgresStore {
             r#"INSERT INTO "{}" (data{}) VALUES {}"#,
             self.table, col_list, values
         )
+    }
+
+    fn rows_per_chunk(&self) -> Result<usize, KumoError> {
+        let params_per_row = self.extra_columns.len().checked_add(1).ok_or_else(|| {
+            KumoError::store_msg("postgres store row parameter count overflows usize")
+        })?;
+        let rows = MAX_BIND_PARAMS / params_per_row;
+        if rows == 0 {
+            return Err(KumoError::store_msg(format!(
+                "postgres store row requires {params_per_row} bind parameters, exceeding limit of {MAX_BIND_PARAMS}"
+            )));
+        }
+        Ok(rows)
     }
 }
 
@@ -155,22 +176,33 @@ impl ItemStore for PostgresStore {
             return Ok(());
         }
 
-        let sql = self.batch_insert_sql(items.len());
+        let rows_per_chunk = self.rows_per_chunk()?;
+        let full_chunk_sql = (items.len() / rows_per_chunk > 1)
+            .then(|| Arc::new(self.batch_insert_sql(rows_per_chunk)));
+
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| KumoError::store("postgres store", e))?;
-        let mut q = sqlx::query(AssertSqlSafe(sql));
-        for item in items {
-            q = q.bind(item);
-            for name in &self.extra_columns {
-                q = q.bind(super::json_val_to_sql_string(item.get(name)));
+
+        for chunk in items.chunks(rows_per_chunk) {
+            let mut q = match (&full_chunk_sql, chunk.len() == rows_per_chunk) {
+                (Some(sql), true) => sqlx::query(AssertSqlSafe(Arc::clone(sql))),
+                _ => sqlx::query(AssertSqlSafe(self.batch_insert_sql(chunk.len()))),
+            };
+            for item in chunk {
+                q = q.bind(item);
+                for name in &self.extra_columns {
+                    q = q.bind(super::json_val_to_sql_string(item.get(name)));
+                }
+            }
+            if let Err(e) = q.execute(&mut *tx).await {
+                let _ = tx.rollback().await;
+                return Err(KumoError::store("postgres store", e));
             }
         }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| KumoError::store("postgres store", e))?;
+
         tx.commit()
             .await
             .map_err(|e| KumoError::store("postgres store", e))?;

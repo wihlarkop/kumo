@@ -2,6 +2,20 @@ use super::ItemStore;
 use crate::error::KumoError;
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, SqlitePool};
+use std::sync::Arc;
+
+/// Conservative per-statement bind parameter ceiling for SQLite.
+///
+/// SQLx 0.9.1's `sqlite` feature bundles SQLite 3.54.1 (`libsqlite3-sys 0.40.0`),
+/// which defaults `SQLITE_MAX_VARIABLE_NUMBER` to `32_766`, whereas SQLite builds
+/// prior to 3.32.0 (possible with `sqlx/sqlite-unbundled`) defaulted to `999`.
+/// Using `999` safely covers both bundled and older unbundled SQLite builds while
+/// assuming `SQLITE_LIMIT_VARIABLE_NUMBER` has not been lowered below `999` at
+/// compile time or via `sqlite3_limit()`.
+///
+/// Note: total SQL statement text and per-parameter value sizes remain bounded
+/// separately by `SQLITE_MAX_SQL_LENGTH` and `SQLITE_MAX_LENGTH`.
+const MAX_BIND_PARAMS: usize = 999;
 
 pub struct SqliteStore {
     pool: SqlitePool,
@@ -62,6 +76,19 @@ impl SqliteStore {
             r#"INSERT INTO "{}" (data{}) VALUES {}"#,
             self.table, col_list, values
         )
+    }
+
+    fn rows_per_chunk(&self) -> Result<usize, KumoError> {
+        let params_per_row = self.extra_columns.len().checked_add(1).ok_or_else(|| {
+            KumoError::store_msg("sqlite store row parameter count overflows usize")
+        })?;
+        let rows = MAX_BIND_PARAMS / params_per_row;
+        if rows == 0 {
+            return Err(KumoError::store_msg(format!(
+                "sqlite store row requires {params_per_row} bind parameters, exceeding limit of {MAX_BIND_PARAMS}"
+            )));
+        }
+        Ok(rows)
     }
 }
 
@@ -148,22 +175,33 @@ impl ItemStore for SqliteStore {
             return Ok(());
         }
 
-        let sql = self.batch_insert_sql(items.len());
+        let rows_per_chunk = self.rows_per_chunk()?;
+        let full_chunk_sql = (items.len() / rows_per_chunk > 1)
+            .then(|| Arc::new(self.batch_insert_sql(rows_per_chunk)));
+
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| KumoError::store("sqlite store", e))?;
-        let mut q = sqlx::query(AssertSqlSafe(sql));
-        for item in items {
-            q = q.bind(item.to_string());
-            for name in &self.extra_columns {
-                q = q.bind(super::json_val_to_sql_string(item.get(name)));
+
+        for chunk in items.chunks(rows_per_chunk) {
+            let mut q = match (&full_chunk_sql, chunk.len() == rows_per_chunk) {
+                (Some(sql), true) => sqlx::query(AssertSqlSafe(Arc::clone(sql))),
+                _ => sqlx::query(AssertSqlSafe(self.batch_insert_sql(chunk.len()))),
+            };
+            for item in chunk {
+                q = q.bind(item.to_string());
+                for name in &self.extra_columns {
+                    q = q.bind(super::json_val_to_sql_string(item.get(name)));
+                }
+            }
+            if let Err(e) = q.execute(&mut *tx).await {
+                let _ = tx.rollback().await;
+                return Err(KumoError::store("sqlite store", e));
             }
         }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| KumoError::store("sqlite store", e))?;
+
         tx.commit()
             .await
             .map_err(|e| KumoError::store("sqlite store", e))?;
