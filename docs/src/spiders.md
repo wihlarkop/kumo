@@ -185,13 +185,47 @@ logging, or custom retry decisions. This avoids matching on display text.
 
 ```rust
 fn allowed_domains(&self) -> Vec<&str> {
-    vec!["example.com"]  // subdomains are included automatically
+    vec!["example.com"]  // exact host and dot-delimited subdomains
 }
 
 fn max_depth(&self) -> Option<usize> {
     Some(3)  // don't follow links more than 3 hops from start_urls
 }
 ```
+
+When `allowed_domains()` returns a non-empty list, kumo enforces strict
+URL-parsed hostname-boundary matching for **both** initial seed URLs
+(`start_urls()`) and discovered follow-up requests in single-spider
+(`CrawlEngine::run`) and multi-spider (`CrawlEngine::run_all`) crawls.
+Out-of-scope requests are never scheduled or fetched and emit
+`CrawlEvent::RequestSkipped` with `RequestSkipReason::DomainDenied`.
+
+Matching rules:
+
+- **Exact host and dot-delimited subdomains only:** `"example.com"` matches
+  `https://example.com/`, `https://a.example.com/`, and
+  `https://a.b.example.com/`, while rejecting arbitrary suffixes such as
+  `https://notexample.com/`, `https://evil-example.com/`, and
+  `https://example.com.evil.test/`.
+- **Normalization:** DNS names are normalized case-insensitively with UTS #46
+  IDNA/Punycode (`"münchen.de"` matches `https://xn--mnchen-3ya.de/` and
+  `https://shop.münchen.de/`), a single optional trailing FQDN dot
+  (`"example.com."` / `https://a.example.com./`), and a single optional leading
+  dot in allowlist entries (`".example.com"`).
+- **Explicit ports:** Candidate URL ports are ignored during host matching
+  (`https://example.com:8443/path` matches `"example.com"`). Allowlist entries
+  must be bare hostnames or IP literals — entries containing ports, schemes, or
+  paths (such as `"example.com:8443"` or `"https://example.com"`) are ignored.
+- **IP addresses:** IPv4 (e.g. `"127.0.0.1"`) and IPv6 (both `"::1"` and
+  `"[::1]"`) entries match on exact IP equality only and are never treated as
+  suffix patterns (abbreviated forms like `"0.1"` or `"1.1"` are rejected).
+- **Invalid entries fail closed:** Empty strings, whitespace, wildcards
+  (`"*"`), malformed dots (`"."`, `".."`), and unparseable/hostless URLs are
+  rejected safely without panicking or acting as wildcards.
+
+> **Note on HTTP redirects:** `allowed_domains()` enforces crawl-scope
+> boundaries when enqueueing seed and discovered URLs. Enforcing scope across
+> HTTP `3xx` redirect chains is tracked separately in issue `#132`.
 
 ## CrawlEngine Builder
 
