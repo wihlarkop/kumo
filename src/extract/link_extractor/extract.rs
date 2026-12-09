@@ -6,10 +6,9 @@ impl LinkExtractor {
     /// Extract all links from `response`, resolve relative URLs, apply filters,
     /// and deduplicate. Returns absolute URLs in document order.
     pub fn extract(&self, response: &Response) -> Vec<String> {
-        let Some(html) = response.text() else {
+        if self.tags.is_empty() || self.attrs.is_empty() {
             return vec![];
-        };
-        let document = scraper::Html::parse_document(html);
+        }
 
         let selector_str = self
             .tags
@@ -17,7 +16,14 @@ impl LinkExtractor {
             .flat_map(|tag| self.attrs.iter().map(move |attr| format!("{tag}[{attr}]")))
             .collect::<Vec<_>>()
             .join(",");
-        let href_sel = scraper::Selector::parse(&selector_str).unwrap();
+        let Ok(href_sel) = scraper::Selector::parse(&selector_str) else {
+            return vec![];
+        };
+
+        let Some(html) = response.text() else {
+            return vec![];
+        };
+        let document = scraper::Html::parse_document(html);
 
         let hrefs = if let Some(ref scoped) = self.scope_html(&document) {
             let fragment = scraper::Html::parse_fragment(scoped);
