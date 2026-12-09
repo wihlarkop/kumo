@@ -24,10 +24,7 @@ use super::{
     setup::{
         FetcherArgs, build_http_client, build_raw_fetcher, build_robots_cache, wrap_with_cache,
     },
-    task::{
-        RequestTaskOutput, TaskContext, is_cancelled, process_request_once, should_enqueue,
-        skip_reason,
-    },
+    task::{RequestTaskOutput, TaskContext, is_cancelled, process_request_once, skip_reason},
 };
 use crate::scheduler::ScheduledRequest;
 
@@ -150,6 +147,26 @@ impl CrawlEngine {
         for url in start_urls {
             let request = CrawlRequest::get(url.clone());
             let domain = request.stats_domain().to_string();
+            if let Some(reason) = skip_reason(&request, 0, spider.as_ref()) {
+                observer
+                    .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
+                        spider: spider.name().to_string(),
+                        spider_index: None,
+                        url,
+                        domain,
+                        depth: 0,
+                        reason,
+                    })
+                    .await?;
+                #[cfg(feature = "otel")]
+                crate::otel::record_request_skipped(
+                    spider.name(),
+                    None,
+                    request.stats_domain(),
+                    reason,
+                );
+                continue;
+            }
             if scheduler.push_request(request, 0).await {
                 stats.record_scheduled(&domain);
                 #[cfg(feature = "otel")]
@@ -419,7 +436,27 @@ impl CrawlEngine {
 
                             if !shutting_down {
                                 for (follow_request, follow_depth) in output.follows {
-                                    if should_enqueue(&follow_request, follow_depth, spider.as_ref()) {
+                                    if let Some(reason) =
+                                        skip_reason(&follow_request, follow_depth, spider.as_ref())
+                                    {
+                                        observer
+                                            .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
+                                                spider: spider.name().to_string(),
+                                                spider_index: None,
+                                                domain: follow_request.stats_domain().to_string(),
+                                                url: follow_request.url().to_string(),
+                                                depth: follow_depth,
+                                                reason,
+                                            })
+                                            .await?;
+                                        #[cfg(feature = "otel")]
+                                        crate::otel::record_request_skipped(
+                                            spider.name(),
+                                            None,
+                                            follow_request.stats_domain(),
+                                            reason,
+                                        );
+                                    } else {
                                         let domain = follow_request.stats_domain().to_string();
                                         let event_url = observer
                                             .is_enabled()
@@ -473,26 +510,6 @@ impl CrawlEngine {
                                                 .await?;
                                         }
                                         update_live_stats(live_stats_enabled, &live_stats, &stats, start).await;
-                                    } else if let Some(reason) =
-                                        skip_reason(&follow_request, follow_depth, spider.as_ref())
-                                    {
-                                        observer
-                                            .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
-                                            spider: spider.name().to_string(),
-                                            spider_index: None,
-                                            domain: follow_request.stats_domain().to_string(),
-                                            url: follow_request.url().to_string(),
-                                            depth: follow_depth,
-                                            reason,
-                                        })
-                                            .await?;
-                                        #[cfg(feature = "otel")]
-                                        crate::otel::record_request_skipped(
-                                            spider.name(),
-                                            None,
-                                            follow_request.stats_domain(),
-                                            reason,
-                                        );
                                     }
                                 }
                             }
