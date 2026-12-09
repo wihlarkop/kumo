@@ -75,7 +75,7 @@ runs can alert when many pages require browser rendering.
 BrowserConfig::headless()
     .viewport(1920, 1080)            // set viewport size
     .user_agent("Mozilla/5.0 ...")   // override User-Agent
-    .stealth()                       // enable JS stealth patches (requires stealth feature)
+    .stealth()                       // enable JS stealth patches (browser feature; does not require stealth)
     .timeout(Duration::from_secs(45))
 
 // Headed (debugging — shows the browser window)

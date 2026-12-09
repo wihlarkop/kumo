@@ -49,7 +49,7 @@ impl HttpClientPolicy {
     }
 
     #[cfg(feature = "stealth")]
-    pub(crate) fn wreq_builder(&self, emulation: wreq_util::Emulation) -> wreq::ClientBuilder {
+    pub(crate) fn wreq_builder(&self, emulation: wreq_util::Profile) -> wreq::ClientBuilder {
         let builder = wreq::Client::builder()
             .emulation(emulation)
             .cookie_store(true)

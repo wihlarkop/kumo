@@ -2,24 +2,27 @@
 
 The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, which spoofs TLS fingerprints and HTTP/2 settings to mimic real browsers. Combined with `BrowserConfig::stealth()`, it also patches JavaScript APIs (navigator, plugins, webGL) that bot-detection systems probe.
 
+!!! warning "Toolchain & MSRV requirement"
+    Core Kumo supports Rust **1.94** (`rust-version = "1.94"`). Enabling the
+    optional `stealth` feature targets Rust **1.98 or newer** (pending final
+    verification) because `wreq 0.16.5` and `wreq-util 0.2.1` declare
+    `rust-version = "1.98"`. Cargo's package-level `rust-version` cannot express
+    a feature-specific MSRV, so downstream consumers enabling `stealth` must
+    build with Rust 1.98+.
+
 !!! warning "Build requirements"
-    The `stealth` feature compiles BoringSSL from source. You need **cmake** and **nasm** on your build machine:
+    The `stealth` feature compiles BoringSSL (`btls-sys`) from source. You need **cmake** and **nasm** on your build machine:
 
     - Ubuntu/Debian: `sudo apt install cmake nasm`
     - macOS: `brew install cmake nasm`
     - Windows: install via [cmake.org](https://cmake.org/download/) and [nasm.us](https://www.nasm.us/)
 
-!!! warning "Experimental dependency status"
-    Kumo's `stealth` feature uses `wreq` for TLS/HTTP2 browser fingerprint
-    emulation and `wreq-util` for named browser profiles such as Chrome 131,
-    Firefox 128, Safari 18, and Edge 127. Keep `stealth` behind an explicit
-    feature flag and prefer the standard HTTP or browser fetchers unless you
-    specifically need TLS fingerprint emulation.
-
-!!! warning "Release gate"
-    The published `wreq-util` crate metadata is currently copyleft-licensed
-    (`GPL-3.0` on the 2.x line and `LGPL-3.0` on the 3.x release candidates).
-    Review that license before enabling `stealth` in redistributable binaries.
+!!! note "Optional dependency status"
+    Kumo's `stealth` feature uses `wreq 0.16.5` (`Apache-2.0`) for TLS/HTTP2
+    browser fingerprint emulation and `wreq-util 0.2.1` (`Apache-2.0`) for named
+    browser profiles such as Chrome 131, Firefox 128, Safari 18, and Edge 127.
+    Keep `stealth` behind an explicit feature flag and prefer the standard HTTP
+    or browser fetchers unless you specifically need TLS fingerprint emulation.
 
 ## Installation
 
@@ -30,11 +33,15 @@ kumo = { version = "0.3", features = ["stealth"] }
 ## Migration Notes
 
 Kumo 0.3.14 migrated the optional `stealth` fetcher from `rquest` to `wreq`
-because the previously locked `rquest` version was yanked. The public Kumo API
-is unchanged: keep using `StealthHttpFetcher`, `StealthProfile`, or
-`CrawlEngine::builder().stealth(...)` as before. Runtime TLS/HTTP2 fingerprints
-now come from `wreq` and `wreq-util`, so validate stealth behavior against your
-target sites after upgrading.
+because the previously locked `rquest` version was yanked, and the next release
+migrates `stealth` from the legacy yanked `wreq 5.3.0` / `GPL-3.0`
+`wreq-util 2.2.6` pair to `wreq 0.16.5` / `wreq-util 0.2.1` (`Apache-2.0`). The
+public Kumo API is unchanged: keep using `StealthHttpFetcher`, `StealthProfile`,
+or `CrawlEngine::builder().stealth(...)` as before. Runtime TLS/HTTP2
+fingerprints come from `wreq` and `wreq-util`, so validate stealth behavior
+against your target sites after upgrading. Downstream consumers enabling
+`stealth` must use Rust 1.98 or newer while core Kumo continues to target Rust
+1.94.
 
 ## HTTP-Level Stealth
 
@@ -60,11 +67,15 @@ Available profiles:
 
 ## Browser-Level Stealth
 
-When combined with the `browser` feature, `BrowserConfig::stealth()` also patches JavaScript APIs:
+`BrowserConfig::stealth()` injects JavaScript anti-detection patches and only
+requires the `browser` feature (it does **not** require `stealth` or BoringSSL):
 
 ```toml
-kumo = { version = "0.3", features = ["stealth", "browser"] }
+kumo = { version = "0.5", features = ["browser"] }
 ```
+
+Combine `features = ["stealth", "browser"]` only if you want both HTTP-level
+TLS/HTTP2 fingerprint emulation and browser JavaScript stealth patches.
 
 ```rust
 CrawlEngine::builder()
