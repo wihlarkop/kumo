@@ -2,6 +2,36 @@ use super::ItemStore;
 use crate::error::KumoError;
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, SqlitePool};
+use std::sync::Arc;
+
+/// Conservative multi-row batching parameter target for SQLite.
+///
+/// SQLx 0.9.1's `sqlite` feature bundles SQLite 3.54.1 (`libsqlite3-sys 0.40.0`),
+/// which defaults `SQLITE_MAX_VARIABLE_NUMBER` to `32_766`, whereas SQLite builds
+/// prior to 3.32.0 (possible with `sqlx/sqlite-unbundled`) defaulted to `999`.
+/// Multi-row chunks target at most `999` bind parameters when `params_per_row <= 999`;
+/// wider rows (`params_per_row > 999`) fall back to single-row statements (`1` row per
+/// chunk) so valid wide rows on modern SQLite are not rejected prematurely and the
+/// active SQLite backend validates actual variable/column limits.
+///
+/// Note: lower runtime limits configured via `sqlite3_limit(SQLITE_LIMIT_VARIABLE_NUMBER)`
+/// (below `999` for multi-row chunks, or below `params_per_row` for wide single-row
+/// statements) and statement/value size limits (`SQLITE_MAX_SQL_LENGTH`,
+/// `SQLITE_MAX_LENGTH`) remain enforced by SQLite at execution time.
+const BATCH_PARAM_TARGET: usize = 999;
+
+fn rollback_error_category(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::Database(_) => "database",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Tls(_) => "tls",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::PoolTimedOut => "pool_timed_out",
+        sqlx::Error::PoolClosed => "pool_closed",
+        sqlx::Error::WorkerCrashed => "worker_crashed",
+        _ => "other",
+    }
+}
 
 pub struct SqliteStore {
     pool: SqlitePool,
@@ -62,6 +92,13 @@ impl SqliteStore {
             r#"INSERT INTO "{}" (data{}) VALUES {}"#,
             self.table, col_list, values
         )
+    }
+
+    fn rows_per_chunk(&self) -> Result<usize, KumoError> {
+        let params_per_row = self.extra_columns.len().checked_add(1).ok_or_else(|| {
+            KumoError::store_msg("sqlite store row parameter count overflows usize")
+        })?;
+        Ok((BATCH_PARAM_TARGET / params_per_row).max(1))
     }
 }
 
@@ -148,22 +185,45 @@ impl ItemStore for SqliteStore {
             return Ok(());
         }
 
-        let sql = self.batch_insert_sql(items.len());
+        let rows_per_chunk = self.rows_per_chunk()?;
+        let full_chunk_sql = (items.len() / rows_per_chunk > 1)
+            .then(|| Arc::new(self.batch_insert_sql(rows_per_chunk)));
+
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| KumoError::store("sqlite store", e))?;
-        let mut q = sqlx::query(AssertSqlSafe(sql));
-        for item in items {
-            q = q.bind(item.to_string());
-            for name in &self.extra_columns {
-                q = q.bind(super::json_val_to_sql_string(item.get(name)));
+
+        for chunk in items.chunks(rows_per_chunk) {
+            let mut q = match (&full_chunk_sql, chunk.len() == rows_per_chunk) {
+                (Some(sql), true) => sqlx::query(AssertSqlSafe(Arc::clone(sql))),
+                _ => sqlx::query(AssertSqlSafe(self.batch_insert_sql(chunk.len()))),
+            };
+            for item in chunk {
+                q = q.bind(item.to_string());
+                for name in &self.extra_columns {
+                    q = q.bind(super::json_val_to_sql_string(item.get(name)));
+                }
+            }
+            if let Err(e) = q.execute(&mut *tx).await {
+                // Best-effort explicit rollback before returning the primary execution error;
+                // rollback completion is not guaranteed if the connection or worker failed.
+                if let Err(rollback_err) = tx.rollback().await {
+                    tracing::warn!(
+                        target: crate::logging::target::ITEM,
+                        event = "store.sql.rollback_failed",
+                        backend = "sqlite",
+                        table = %self.table,
+                        rollback_error_category = rollback_error_category(&rollback_err),
+                        "sqlite store batch rollback did not confirm completion after write error"
+                    );
+                }
+                return Err(KumoError::store("sqlite store", e));
             }
         }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| KumoError::store("sqlite store", e))?;
+
+        // Note: a commit error may leave commit completion ambiguous.
         tx.commit()
             .await
             .map_err(|e| KumoError::store("sqlite store", e))?;
