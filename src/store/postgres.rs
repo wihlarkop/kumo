@@ -11,6 +11,19 @@ use std::sync::Arc;
 /// PostgreSQL's 32-bit wire message framing and per-value `i32::MAX` limits.
 const MAX_BIND_PARAMS: usize = u16::MAX as usize;
 
+fn rollback_error_category(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::Database(_) => "database",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Tls(_) => "tls",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::PoolTimedOut => "pool_timed_out",
+        sqlx::Error::PoolClosed => "pool_closed",
+        sqlx::Error::WorkerCrashed => "worker_crashed",
+        _ => "other",
+    }
+}
+
 pub struct PostgresStore {
     pool: PgPool,
     table: String,
@@ -198,11 +211,23 @@ impl ItemStore for PostgresStore {
                 }
             }
             if let Err(e) = q.execute(&mut *tx).await {
-                let _ = tx.rollback().await;
+                // Best-effort explicit rollback before returning the primary execution error;
+                // rollback completion is not guaranteed if the connection or server failed.
+                if let Err(rollback_err) = tx.rollback().await {
+                    tracing::warn!(
+                        target: crate::logging::target::ITEM,
+                        event = "store.sql.rollback_failed",
+                        backend = "postgres",
+                        table = %self.table,
+                        rollback_error_category = rollback_error_category(&rollback_err),
+                        "postgres store batch rollback did not confirm completion after write error"
+                    );
+                }
                 return Err(KumoError::store("postgres store", e));
             }
         }
 
+        // Note: a commit transport/protocol error may leave commit completion ambiguous.
         tx.commit()
             .await
             .map_err(|e| KumoError::store("postgres store", e))?;

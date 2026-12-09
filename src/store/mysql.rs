@@ -8,8 +8,23 @@ use std::sync::Arc;
 /// 16-bit integer in SQLx 0.9.1 (`u16::MAX = 65_535`), matching MySQL's placeholder limit.
 ///
 /// Note: individual statement SQL text and `COM_STMT_EXECUTE` parameter payloads remain
-/// bounded separately by MySQL's `max_allowed_packet` configuration.
+/// bounded separately by MySQL's `max_allowed_packet` configuration. Transactional
+/// rollback across chunks requires a transactional storage engine (e.g. InnoDB);
+/// non-transactional tables (such as MyISAM) cannot roll back prior chunks.
 const MAX_BIND_PARAMS: usize = u16::MAX as usize;
+
+fn rollback_error_category(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::Database(_) => "database",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Tls(_) => "tls",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::PoolTimedOut => "pool_timed_out",
+        sqlx::Error::PoolClosed => "pool_closed",
+        sqlx::Error::WorkerCrashed => "worker_crashed",
+        _ => "other",
+    }
+}
 
 pub struct MySqlStore {
     pool: MySqlPool,
@@ -191,11 +206,24 @@ impl ItemStore for MySqlStore {
                 }
             }
             if let Err(e) = q.execute(&mut *tx).await {
-                let _ = tx.rollback().await;
+                // Best-effort explicit rollback before returning the primary execution error;
+                // rollback completion is not guaranteed if the connection failed or if the
+                // target table uses a non-transactional MySQL storage engine.
+                if let Err(rollback_err) = tx.rollback().await {
+                    tracing::warn!(
+                        target: crate::logging::target::ITEM,
+                        event = "store.sql.rollback_failed",
+                        backend = "mysql",
+                        table = %self.table,
+                        rollback_error_category = rollback_error_category(&rollback_err),
+                        "mysql store batch rollback did not confirm completion after write error"
+                    );
+                }
                 return Err(KumoError::store("mysql store", e));
             }
         }
 
+        // Note: a commit transport/protocol error may leave commit completion ambiguous.
         tx.commit()
             .await
             .map_err(|e| KumoError::store("mysql store", e))?;
