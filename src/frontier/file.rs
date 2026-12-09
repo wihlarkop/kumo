@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,31 +37,56 @@ struct StoredFrontierLease {
 }
 
 impl StoredFrontierLease {
+    fn request(&self) -> Result<FrontierRequest, &'static str> {
+        FrontierRequest::try_from(self.request.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveLease {
+    id: FrontierLeaseId,
+    request: FrontierRequest,
+    expires_at_ms: Option<u64>,
+    delivery_count: u32,
+}
+
+impl ActiveLease {
     fn new(
         id: FrontierLeaseId,
-        request: &FrontierRequest,
+        request: FrontierRequest,
         expires_at: Option<SystemTime>,
         delivery_count: u32,
     ) -> Self {
         Self {
-            id: id.to_string(),
-            request: StoredFrontierRequest::from(request),
+            id,
+            request,
             expires_at_ms: expires_at.and_then(system_time_to_ms),
             delivery_count,
         }
     }
 
-    fn lease(&self) -> Result<FrontierLease, &'static str> {
-        Ok(FrontierLease::new(
-            FrontierLeaseId::new(self.id.clone()),
-            FrontierRequest::try_from(self.request.clone())?,
-            self.expires_at_ms.map(system_time_from_ms),
-            self.delivery_count,
-        ))
+    fn is_expired(&self, now: SystemTime) -> bool {
+        self.expires_at_ms
+            .map(system_time_from_ms)
+            .is_some_and(|expires_at| expires_at <= now)
     }
 
-    fn request(&self) -> Result<FrontierRequest, &'static str> {
-        FrontierRequest::try_from(self.request.clone())
+    fn to_frontier_lease(&self) -> FrontierLease {
+        FrontierLease::new(
+            self.id.clone(),
+            self.request.clone(),
+            self.expires_at_ms.map(system_time_from_ms),
+            self.delivery_count,
+        )
+    }
+
+    fn to_stored(&self) -> StoredFrontierLease {
+        StoredFrontierLease {
+            id: self.id.to_string(),
+            request: StoredFrontierRequest::from(&self.request),
+            expires_at_ms: self.expires_at_ms,
+            delivery_count: self.delivery_count,
+        }
     }
 }
 
@@ -131,17 +155,93 @@ fn atomic_write(path: &Path, contents: &str) -> Result<(), KumoError> {
     }
 }
 
+struct FrontierState {
+    queue: VecDeque<FrontierRequest>,
+    leases: Vec<ActiveLease>,
+    dead_letters: Vec<StoredDeadLetter>,
+    seen_bloom: Bloom<String>,
+    /// Exact set of seen dedup keys — persisted so the Bloom filter can be rebuilt on resume.
+    seen_exact: HashSet<String>,
+    push_count: usize,
+    lease_count: u64,
+}
+
+impl FrontierState {
+    fn flush_to_disk(&self, dir: &Path) -> Result<(), KumoError> {
+        let stored_queue: VecDeque<StoredFrontierRequest> =
+            self.queue.iter().map(StoredFrontierRequest::from).collect();
+        let stored_leases: Vec<StoredFrontierLease> =
+            self.leases.iter().map(ActiveLease::to_stored).collect();
+        let queue_json = serde_json::to_string(&stored_queue)
+            .map_err(|e| KumoError::store("serialize queue", e))?;
+        let leases_json = serde_json::to_string(&stored_leases)
+            .map_err(|e| KumoError::store("serialize leases", e))?;
+        let dead_letters_json = serde_json::to_string(&self.dead_letters)
+            .map_err(|e| KumoError::store("serialize dead letters", e))?;
+        let seen_json = serde_json::to_string(&self.seen_exact)
+            .map_err(|e| KumoError::store("serialize seen", e))?;
+
+        atomic_write(&dir.join("queue.json"), &queue_json)?;
+        atomic_write(&dir.join("leases.json"), &leases_json)?;
+        atomic_write(&dir.join("dead_letters.json"), &dead_letters_json)?;
+        atomic_write(&dir.join("seen.json"), &seen_json)?;
+
+        Ok(())
+    }
+
+    fn record_push_and_maybe_flush(&mut self, dir: &Path, flush_every: usize) {
+        self.push_count = self.push_count.wrapping_add(1);
+        if flush_every != 0 && self.push_count.is_multiple_of(flush_every) {
+            self.flush_to_disk(dir).ok();
+        }
+    }
+
+    fn reclaim_expired_leases(&mut self, now: SystemTime) {
+        let mut retained = Vec::with_capacity(self.leases.len());
+
+        for lease in self.leases.drain(..) {
+            if lease.is_expired(now) {
+                self.queue.push_back(lease.request);
+            } else {
+                retained.push(lease);
+            }
+        }
+
+        self.leases = retained;
+    }
+
+    fn next_lease_id(&mut self, now: SystemTime) -> FrontierLeaseId {
+        let sequence = self.lease_count;
+        self.lease_count = self.lease_count.wrapping_add(1);
+        let now_ms = system_time_to_ms(now).unwrap_or(0);
+        FrontierLeaseId::new(format!("file-{now_ms}-{sequence}"))
+    }
+
+    fn remove_lease(&mut self, lease_id: &FrontierLeaseId) -> Option<ActiveLease> {
+        let index = self.leases.iter().position(|lease| &lease.id == lease_id)?;
+        Some(self.leases.remove(index))
+    }
+}
+
 /// File-backed frontier that persists queue state to disk so a crawl can be
 /// resumed after a crash or intentional stop.
 ///
-/// State is stored in two JSON files inside `dir`:
-/// - `queue.json` — pending URLs with depth and retry count
-/// - `seen.json`  — all URLs ever enqueued (used to rebuild the Bloom filter on resume)
+/// State is stored in JSON files inside `dir`:
+/// - `queue.json`        — pending URLs with depth, metadata, and retry count
+/// - `leases.json`       — in-flight leased requests (requeued on open)
+/// - `dead_letters.json` — terminal dead-lettered requests
+/// - `seen.json`         — all dedup keys ever enqueued (used to rebuild the Bloom filter on resume)
 ///
-/// The state is flushed every `flush_every` pushes (default: 100). Flushes write
-/// temporary files, sync them, then replace the state files. Remaining unflushed
-/// state is also written when the engine calls `flush()` on the frontier (end
-/// of crawl), though you should call `flush()` explicitly if you stop early.
+/// In-memory deduplication, queue, lease, dead-letter, and flush snapshot
+/// operations are serialized under a single lock so concurrent operations and
+/// snapshots never observe torn in-memory state. Persistence still writes the
+/// four JSON files sequentially via temporary files, syncs, and renames, so
+/// in-memory atomicity does not provide crash-atomic multi-file persistence.
+///
+/// The state is flushed every `flush_every` pushes (default: 100) and on lease
+/// lifecycle transitions. Remaining unflushed state is also written when the
+/// engine calls `flush()` on the frontier (end of crawl), though you should
+/// call `flush()` explicitly if you stop early.
 ///
 /// # Example
 /// ```rust,ignore
@@ -150,16 +250,9 @@ fn atomic_write(path: &Path, contents: &str) -> Result<(), KumoError> {
 ///     .frontier(FileFrontier::open("./crawl-state")?)
 /// ```
 pub struct FileFrontier {
-    queue: Mutex<VecDeque<FrontierRequest>>,
-    leases: Mutex<Vec<StoredFrontierLease>>,
-    dead_letters: Mutex<Vec<StoredDeadLetter>>,
-    seen_bloom: Mutex<Bloom<String>>,
-    /// Exact list of seen URLs — persisted so the Bloom filter can be rebuilt on resume.
-    seen_exact: Mutex<Vec<String>>,
+    state: Mutex<FrontierState>,
     dir: PathBuf,
     flush_every: usize,
-    push_count: AtomicUsize,
-    lease_count: AtomicU64,
 }
 
 /// Snapshot of a [`FileFrontier`] in-memory state.
@@ -202,17 +295,19 @@ impl FileFrontier {
         let mut bloom =
             Bloom::new_for_fp_rate(BLOOM_CAPACITY, 0.001).expect("valid bloom filter parameters");
 
-        let seen_exact: Vec<String> = if seen_path.exists() {
+        let seen_exact: HashSet<String> = if seen_path.exists() {
             let data = std::fs::read_to_string(&seen_path)
                 .map_err(|e| KumoError::store("read seen.json", e))?;
             let urls: Vec<String> =
                 serde_json::from_str(&data).map_err(|e| KumoError::store("parse seen.json", e))?;
-            for url in &urls {
-                bloom.set(url);
+            let mut seen = HashSet::with_capacity(urls.len());
+            for url in urls {
+                bloom.set(&url);
+                seen.insert(url);
             }
-            urls
+            seen
         } else {
-            Vec::new()
+            HashSet::new()
         };
 
         let mut queue: VecDeque<FrontierRequest> = if queue_path.exists() {
@@ -251,15 +346,17 @@ impl FileFrontier {
         };
 
         Ok(Self {
-            queue: Mutex::new(queue),
-            leases: Mutex::new(Vec::new()),
-            dead_letters: Mutex::new(dead_letters),
-            seen_bloom: Mutex::new(bloom),
-            seen_exact: Mutex::new(seen_exact),
+            state: Mutex::new(FrontierState {
+                queue,
+                leases: Vec::new(),
+                dead_letters,
+                seen_bloom: bloom,
+                seen_exact,
+                push_count: 0,
+                lease_count: 0,
+            }),
             dir,
             flush_every: DEFAULT_FLUSH_EVERY,
-            push_count: AtomicUsize::new(0),
-            lease_count: AtomicU64::new(0),
         })
     }
 
@@ -277,81 +374,20 @@ impl FileFrontier {
     /// This is useful after opening a persisted frontier to confirm how much
     /// queued and deduplication state was recovered before resuming a crawl.
     pub async fn state(&self) -> FileFrontierState {
-        let queued = self.queue.lock().await.len();
-        let seen = self.seen_exact.lock().await.len();
+        let state = self.state.lock().await;
         FileFrontierState {
             dir: self.dir.clone(),
-            queued,
-            seen,
+            queued: state.queue.len(),
+            seen: state.seen_exact.len(),
             flush_every: self.flush_every,
         }
-    }
-
-    async fn flush_to_disk(&self) -> Result<(), KumoError> {
-        let queue = self.queue.lock().await;
-        let leases = self.leases.lock().await;
-        let dead_letters = self.dead_letters.lock().await;
-        let seen = self.seen_exact.lock().await;
-
-        let stored_queue: VecDeque<StoredFrontierRequest> =
-            queue.iter().map(StoredFrontierRequest::from).collect();
-        let queue_json = serde_json::to_string(&stored_queue)
-            .map_err(|e| KumoError::store("serialize queue", e))?;
-        let leases_json =
-            serde_json::to_string(&*leases).map_err(|e| KumoError::store("serialize leases", e))?;
-        let dead_letters_json = serde_json::to_string(&*dead_letters)
-            .map_err(|e| KumoError::store("serialize dead letters", e))?;
-        let seen_json =
-            serde_json::to_string(&*seen).map_err(|e| KumoError::store("serialize seen", e))?;
-
-        atomic_write(&self.dir.join("queue.json"), &queue_json)?;
-        atomic_write(&self.dir.join("leases.json"), &leases_json)?;
-        atomic_write(&self.dir.join("dead_letters.json"), &dead_letters_json)?;
-        atomic_write(&self.dir.join("seen.json"), &seen_json)?;
-
-        Ok(())
-    }
-
-    async fn reclaim_expired_leases(&self) -> Result<(), KumoError> {
-        let now = SystemTime::now();
-        let mut queue = self.queue.lock().await;
-        let mut leases = self.leases.lock().await;
-        let mut retained = Vec::with_capacity(leases.len());
-
-        for lease in leases.drain(..) {
-            if lease
-                .expires_at_ms
-                .map(system_time_from_ms)
-                .is_some_and(|expires_at| expires_at <= now)
-            {
-                queue.push_back(lease.request().map_err(KumoError::store_msg)?);
-            } else {
-                retained.push(lease);
-            }
-        }
-
-        *leases = retained;
-        Ok(())
-    }
-
-    fn next_lease_id(&self) -> FrontierLeaseId {
-        let sequence = self.lease_count.fetch_add(1, Ordering::Relaxed);
-        let now_ms = system_time_to_ms(SystemTime::now()).unwrap_or(0);
-        FrontierLeaseId::new(format!("file-{now_ms}-{sequence}"))
-    }
-
-    async fn remove_lease(&self, lease_id: &FrontierLeaseId) -> Option<StoredFrontierLease> {
-        let mut leases = self.leases.lock().await;
-        let index = leases
-            .iter()
-            .position(|lease| lease.id == lease_id.as_str())?;
-        Some(leases.remove(index))
     }
 
     /// Flush current state to disk immediately. Call this before stopping the
     /// engine early if you want to resume the crawl later.
     pub async fn flush(&self) -> Result<(), KumoError> {
-        self.flush_to_disk().await
+        let state = self.state.lock().await;
+        state.flush_to_disk(&self.dir)
     }
 }
 
@@ -381,80 +417,65 @@ impl Frontier for FileFrontier {
     }
 
     async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        let url = request.dedup_key().to_string();
+        let mut state = self.state.lock().await;
         if !request.dont_filter_enabled() {
-            let maybe_seen = {
-                let mut bloom = self.seen_bloom.lock().await;
-                let maybe_seen = bloom.check(&url);
-                if !maybe_seen {
-                    bloom.set(&url);
-                }
-                maybe_seen
-            };
-
-            let mut seen = self.seen_exact.lock().await;
-            if maybe_seen && seen.iter().any(|seen_url| seen_url == &url) {
+            let url = request.dedup_key().to_string();
+            if !state.seen_bloom.check(&url) {
+                state.seen_bloom.set(&url);
+            }
+            if !state.seen_exact.insert(url) {
                 return false;
             }
-            seen.push(url);
         }
 
-        self.queue
-            .lock()
-            .await
+        state
+            .queue
             .push_back(FrontierRequest::new(request, depth, 0));
-
-        let count = self.push_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.flush_every != 0 && count.is_multiple_of(self.flush_every) {
-            self.flush_to_disk().await.ok();
-        }
+        state.record_push_and_maybe_flush(&self.dir, self.flush_every);
         true
     }
 
     async fn push_request_force(&self, queued: FrontierRequest) {
-        self.queue.lock().await.push_back(queued);
-        let count = self.push_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.flush_every != 0 && count.is_multiple_of(self.flush_every) {
-            self.flush_to_disk().await.ok();
-        }
+        let mut state = self.state.lock().await;
+        state.queue.push_back(queued);
+        state.record_push_and_maybe_flush(&self.dir, self.flush_every);
     }
 
     async fn pop_request(&self) -> Option<FrontierRequest> {
-        self.reclaim_expired_leases().await.ok();
-        self.queue.lock().await.pop_front()
+        let mut state = self.state.lock().await;
+        state.reclaim_expired_leases(SystemTime::now());
+        state.queue.pop_front()
     }
 
     async fn lease_request(&self, ttl: Duration) -> Option<FrontierLease> {
-        self.reclaim_expired_leases().await.ok();
+        let mut state = self.state.lock().await;
+        let now = SystemTime::now();
+        state.reclaim_expired_leases(now);
 
-        let request = {
-            let mut queue = self.queue.lock().await;
-            queue.pop_front()?
-        };
-        let id = self.next_lease_id();
-        let expires_at = Some(SystemTime::now() + ttl);
-        let stored = StoredFrontierLease::new(id.clone(), &request, expires_at, 1);
-        let lease = stored.lease().ok()?;
+        let request = state.queue.pop_front()?;
+        let id = state.next_lease_id(now);
+        let expires_at = now.checked_add(ttl);
+        let active = ActiveLease::new(id, request, expires_at, 1);
+        let lease = active.to_frontier_lease();
 
-        self.leases.lock().await.push(stored);
-        self.flush_to_disk().await.ok();
+        state.leases.push(active);
+        state.flush_to_disk(&self.dir).ok();
 
         Some(lease)
     }
 
     async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        self.remove_lease(lease_id).await;
-        self.flush_to_disk().await
+        let mut state = self.state.lock().await;
+        state.remove_lease(lease_id);
+        state.flush_to_disk(&self.dir)
     }
 
     async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        if let Some(lease) = self.remove_lease(lease_id).await {
-            self.queue
-                .lock()
-                .await
-                .push_back(lease.request().map_err(KumoError::store_msg)?);
+        let mut state = self.state.lock().await;
+        if let Some(lease) = state.remove_lease(lease_id) {
+            state.queue.push_back(lease.request);
         }
-        self.flush_to_disk().await
+        state.flush_to_disk(&self.dir)
     }
 
     async fn dead_letter(
@@ -462,16 +483,17 @@ impl Frontier for FileFrontier {
         lease_id: &FrontierLeaseId,
         reason: DeadLetterReason,
     ) -> Result<(), KumoError> {
-        if let Some(lease) = self.remove_lease(lease_id).await {
-            self.dead_letters.lock().await.push(StoredDeadLetter {
-                id: lease.id,
-                request: lease.request,
+        let mut state = self.state.lock().await;
+        if let Some(lease) = state.remove_lease(lease_id) {
+            state.dead_letters.push(StoredDeadLetter {
+                id: lease.id.to_string(),
+                request: StoredFrontierRequest::from(&lease.request),
                 reason: reason.as_str().to_string(),
                 delivery_count: lease.delivery_count,
                 dead_lettered_at_ms: system_time_to_ms(SystemTime::now()),
             });
         }
-        self.flush_to_disk().await
+        state.flush_to_disk(&self.dir)
     }
 
     fn supports_leases(&self) -> bool {
@@ -479,11 +501,12 @@ impl Frontier for FileFrontier {
     }
 
     async fn len(&self) -> usize {
-        self.reclaim_expired_leases().await.ok();
-        self.queue.lock().await.len()
+        let mut state = self.state.lock().await;
+        state.reclaim_expired_leases(SystemTime::now());
+        state.queue.len()
     }
 
     async fn flush(&self) -> Result<(), KumoError> {
-        self.flush_to_disk().await
+        FileFrontier::flush(self).await
     }
 }
