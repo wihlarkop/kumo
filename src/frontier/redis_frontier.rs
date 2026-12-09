@@ -1,11 +1,15 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rand::Rng;
 use redis::{AsyncCommands, Client};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::{
     error::KumoError,
@@ -433,6 +437,37 @@ struct RedisLeaseValue {
 ///   lease expiry, and `push_force` retries yield at-least-once behavior on
 ///   healthy Redis and may drop or duplicate work under severe outages.
 ///
+/// # Connection Reuse & Reconnect Semantics
+///
+/// `RedisFrontier` reuses a persistent [`redis::aio::MultiplexedConnection`]
+/// rather than opening a fresh TCP/TLS connection per operation:
+///
+/// - **Initial validation & reuse:** [`RedisFrontier::new`] opens one
+///   multiplexed connection, validates it with `PING`, and stores that
+///   validated handle for immediate reuse across subsequent operations.
+/// - **Concurrent multiplexing:** Callers clone the cached handle under a
+///   short synchronous read lock (never held across `.await`) and execute
+///   commands concurrently over the shared multiplexed transport without
+///   serializing Redis operations under a global mutex.
+/// - **Safe generation-gated reconnect:** When a command fails with a
+///   transport/I/O, timeout, parse, authentication, or unrecoverable
+///   connection error, only the matching connection generation is invalidated.
+///   Subsequent operations coalesce onto a single `PING`-validated reconnect
+///   attempt instead of spawning parallel handshakes.
+/// - **No blind write replay:** Commands that fail after dispatch are never
+///   replayed automatically and are never reclassified as confirmed
+///   pre-mutation rejections; pre-dispatch connection acquisition/reconnect
+///   failures fail before dispatch (`ConfirmedPreMutation` for writes), while
+///   post-dispatch transport errors remain `AmbiguousNetwork`.
+/// - **Limitations:** Under default RESP2 connections, an idle socket closed
+///   by Redis (`timeout`) is detected on the next dispatched command rather
+///   than proactively. Multi-step operations (`prepare_ready_queue` +
+///   `lease_request`/`pop_request`, `lease_payload` + `release_lease`, `len`)
+///   do not span connections or roll back earlier steps on mid-sequence drops.
+///   `len()` still returns `0` when Redis is unavailable (not outage-safe
+///   termination), and Kumo does not guarantee exactly-once or unconditional
+///   at-least-once delivery.
+///
 /// # Error-Reporting Limitations
 ///
 /// Because [`Frontier::push`] and [`Frontier::push_request`] return `bool`,
@@ -459,7 +494,7 @@ struct RedisLeaseValue {
 ///     .await?;
 /// ```
 pub struct RedisFrontier {
-    client: Client,
+    connections: ConnectionCache,
     queue_key: String,
     ready_key: String,
     seen_key: String,
@@ -472,6 +507,206 @@ pub struct RedisFrontier {
     sequence: AtomicU64,
 }
 
+#[derive(Clone)]
+struct CachedConnection {
+    generation: u64,
+    conn: redis::aio::MultiplexedConnection,
+}
+
+impl CachedConnection {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn conn_mut(&mut self) -> &mut redis::aio::MultiplexedConnection {
+        &mut self.conn
+    }
+}
+
+type ReconnectOutcome = Option<Result<CachedConnection, (&'static str, redis::RedisError)>>;
+
+enum SlotState {
+    Connected(CachedConnection),
+    Disconnected,
+    Connecting {
+        attempt_id: u64,
+        rx: watch::Receiver<ReconnectOutcome>,
+    },
+}
+
+struct ConnectionCacheInner {
+    next_generation: u64,
+    next_attempt_id: u64,
+    state: SlotState,
+}
+
+struct ConnectionCache {
+    client: Client,
+    inner: RwLock<ConnectionCacheInner>,
+}
+
+struct ReconnectGuard<'a> {
+    inner: &'a RwLock<ConnectionCacheInner>,
+    attempt_id: u64,
+    completed: bool,
+}
+
+impl Drop for ReconnectGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let SlotState::Connecting { attempt_id, .. } = guard.state
+            && attempt_id == self.attempt_id
+        {
+            guard.state = SlotState::Disconnected;
+        }
+    }
+}
+
+fn should_invalidate_connection(err: &redis::RedisError) -> bool {
+    err.is_unrecoverable_error() || err.is_io_error()
+}
+
+enum AcquireStep {
+    Ready(CachedConnection),
+    Wait(watch::Receiver<ReconnectOutcome>),
+    Disconnected,
+}
+
+impl ConnectionCache {
+    fn new(client: Client, initial_conn: redis::aio::MultiplexedConnection) -> Self {
+        Self {
+            client,
+            inner: RwLock::new(ConnectionCacheInner {
+                next_generation: 1,
+                next_attempt_id: 0,
+                state: SlotState::Connected(CachedConnection {
+                    generation: 0,
+                    conn: initial_conn,
+                }),
+            }),
+        }
+    }
+
+    fn inspect_state(state: &SlotState) -> AcquireStep {
+        match state {
+            SlotState::Connected(cached) => AcquireStep::Ready(cached.clone()),
+            SlotState::Connecting { rx, .. } => AcquireStep::Wait(rx.clone()),
+            SlotState::Disconnected => AcquireStep::Disconnected,
+        }
+    }
+
+    async fn connect_and_ping(
+        client: &Client,
+    ) -> Result<redis::aio::MultiplexedConnection, (&'static str, redis::RedisError)> {
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| ("redis get connection", e))?;
+        let _pong: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| ("redis ping", e))?;
+        Ok(conn)
+    }
+
+    async fn wait_for_reconnect(
+        mut rx: watch::Receiver<ReconnectOutcome>,
+    ) -> Result<CachedConnection, KumoError> {
+        loop {
+            if let Some(outcome) = rx.borrow_and_update().clone() {
+                return outcome.map_err(|(ctx, err)| KumoError::store(ctx, err));
+            }
+            if rx.changed().await.is_err() {
+                return Err(KumoError::store_msg(
+                    "redis connection attempt cancelled before completion",
+                ));
+            }
+        }
+    }
+
+    async fn acquire(&self) -> Result<CachedConnection, KumoError> {
+        let fast_step = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            Self::inspect_state(&guard.state)
+        };
+        match fast_step {
+            AcquireStep::Ready(cached) => return Ok(cached),
+            AcquireStep::Wait(rx) => return Self::wait_for_reconnect(rx).await,
+            AcquireStep::Disconnected => {}
+        }
+
+        let (attempt_id, tx) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            match Self::inspect_state(&guard.state) {
+                AcquireStep::Ready(cached) => return Ok(cached),
+                AcquireStep::Wait(rx) => {
+                    drop(guard);
+                    return Self::wait_for_reconnect(rx).await;
+                }
+                AcquireStep::Disconnected => {
+                    let attempt_id = guard.next_attempt_id;
+                    guard.next_attempt_id = guard.next_attempt_id.wrapping_add(1);
+                    let (tx, rx) = watch::channel(None);
+                    guard.state = SlotState::Connecting { attempt_id, rx };
+                    (attempt_id, tx)
+                }
+            }
+        };
+
+        let mut drop_guard = ReconnectGuard {
+            inner: &self.inner,
+            attempt_id,
+            completed: false,
+        };
+
+        match Self::connect_and_ping(&self.client).await {
+            Ok(conn) => {
+                let cached = {
+                    let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                    let generation = guard.next_generation;
+                    guard.next_generation = guard.next_generation.wrapping_add(1);
+                    let cached = CachedConnection { generation, conn };
+                    guard.state = SlotState::Connected(cached.clone());
+                    drop_guard.completed = true;
+                    cached
+                };
+                let _ = tx.send(Some(Ok(cached.clone())));
+                Ok(cached)
+            }
+            Err((context, err)) => {
+                {
+                    let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                    if let SlotState::Connecting {
+                        attempt_id: cur_id, ..
+                    } = guard.state
+                        && cur_id == attempt_id
+                    {
+                        guard.state = SlotState::Disconnected;
+                    }
+                    drop_guard.completed = true;
+                }
+                let _ = tx.send(Some(Err((context, err.clone()))));
+                Err(KumoError::store(context, err))
+            }
+        }
+    }
+
+    fn handle_error(&self, generation: u64, err: &redis::RedisError) {
+        if !should_invalidate_connection(err) {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let SlotState::Connected(active) = &guard.state
+            && active.generation == generation
+        {
+            guard.state = SlotState::Disconnected;
+        }
+    }
+}
+
 impl RedisFrontier {
     /// Connect to Redis and verify the connection with a PING.
     pub async fn new(
@@ -480,20 +715,13 @@ impl RedisFrontier {
         seen_key: impl Into<String>,
     ) -> Result<Self, KumoError> {
         let client = Client::open(url).map_err(|e| KumoError::store("redis connect", e))?;
-
-        let mut conn = client
-            .get_multiplexed_async_connection()
+        let conn = ConnectionCache::connect_and_ping(&client)
             .await
-            .map_err(|e| KumoError::store("redis get connection", e))?;
-
-        let _pong: String = redis::cmd("PING")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| KumoError::store("redis ping", e))?;
+            .map_err(|(ctx, e)| KumoError::store(ctx, e))?;
 
         let queue_key = queue_key.into();
         Ok(Self {
-            client,
+            connections: ConnectionCache::new(client, conn),
             delayed_key: format!("{queue_key}:delayed"),
             ready_key: format!("{queue_key}:ready"),
             leases_key: format!("{queue_key}:leases"),
@@ -509,7 +737,8 @@ impl RedisFrontier {
 
     /// Delete all Redis keys owned by this frontier to start a fresh crawl.
     pub async fn clear(&self) -> Result<(), KumoError> {
-        let mut conn = self.conn().await?;
+        let mut leased = self.conn().await?;
+        let generation = leased.generation();
         redis::pipe()
             .del(&self.queue_key)
             .del(&self.ready_key)
@@ -519,16 +748,33 @@ impl RedisFrontier {
             .del(&self.lease_deadlines_key)
             .del(&self.delivery_counts_key)
             .del(&self.dead_letters_key)
-            .query_async::<()>(&mut conn)
+            .query_async::<()>(leased.conn_mut())
             .await
-            .map_err(|e| KumoError::store("redis clear", e))
+            .map_err(|e| self.map_redis_error(generation, "redis clear", e))
     }
 
-    async fn conn(&self) -> Result<redis::aio::MultiplexedConnection, KumoError> {
-        self.client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|e| KumoError::store("redis connection", e))
+    async fn conn(&self) -> Result<CachedConnection, KumoError> {
+        self.connections.acquire().await
+    }
+
+    fn map_redis_error(
+        &self,
+        generation: u64,
+        context: &'static str,
+        err: redis::RedisError,
+    ) -> KumoError {
+        self.connections.handle_error(generation, &err);
+        KumoError::store(context, err)
+    }
+
+    fn opt_redis<T>(&self, generation: u64, res: redis::RedisResult<T>) -> Option<T> {
+        match res {
+            Ok(val) => Some(val),
+            Err(err) => {
+                self.connections.handle_error(generation, &err);
+                None
+            }
+        }
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -563,10 +809,8 @@ impl RedisFrontier {
             .and_then(|stored| FrontierRequest::try_from(stored).ok())
     }
 
-    async fn reclaim_expired_leases(
-        &self,
-        conn: &mut redis::aio::MultiplexedConnection,
-    ) -> Result<(), KumoError> {
+    async fn reclaim_expired_leases(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(RECLAIM_LEASES_SCRIPT)
             .arg(3)
@@ -576,16 +820,14 @@ impl RedisFrontier {
             .arg(now_ms())
             .arg(REDIS_BATCH_LIMIT)
             .arg(self.next_id("ready-reclaim"))
-            .query_async::<i64>(conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis reclaim leases", e))
+            .map_err(|e| self.map_redis_error(generation, "redis reclaim leases", e))
     }
 
-    async fn promote_due_delayed(
-        &self,
-        conn: &mut redis::aio::MultiplexedConnection,
-    ) -> Result<(), KumoError> {
+    async fn promote_due_delayed(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(PROMOTE_DELAYED_SCRIPT)
             .arg(2)
@@ -593,25 +835,20 @@ impl RedisFrontier {
             .arg(&self.ready_key)
             .arg(now_ms())
             .arg(REDIS_BATCH_LIMIT)
-            .query_async::<i64>(conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis promote delayed", e))
+            .map_err(|e| self.map_redis_error(generation, "redis promote delayed", e))
     }
 
-    async fn prepare_ready_queue(
-        &self,
-        conn: &mut redis::aio::MultiplexedConnection,
-    ) -> Result<(), KumoError> {
-        self.reclaim_expired_leases(conn).await?;
-        self.promote_due_delayed(conn).await?;
-        self.migrate_legacy_queue(conn).await
+    async fn prepare_ready_queue(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
+        self.reclaim_expired_leases(leased).await?;
+        self.promote_due_delayed(leased).await?;
+        self.migrate_legacy_queue(leased).await
     }
 
-    async fn migrate_legacy_queue(
-        &self,
-        conn: &mut redis::aio::MultiplexedConnection,
-    ) -> Result<(), KumoError> {
+    async fn migrate_legacy_queue(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(MIGRATE_LEGACY_QUEUE_SCRIPT)
             .arg(2)
@@ -619,19 +856,32 @@ impl RedisFrontier {
             .arg(&self.ready_key)
             .arg(REDIS_BATCH_LIMIT)
             .arg(self.next_id("ready-legacy"))
-            .query_async::<i64>(conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis migrate legacy queue", e))
+            .map_err(|e| self.map_redis_error(generation, "redis migrate legacy queue", e))
     }
 
     async fn lease_payload(
         &self,
         lease_id: &FrontierLeaseId,
-        conn: &mut redis::aio::MultiplexedConnection,
+        leased: &mut CachedConnection,
     ) -> Option<RedisLeaseValue> {
-        let raw: Option<String> = conn.hget(&self.leases_key, lease_id.as_str()).await.ok()?;
+        let generation = leased.generation();
+        let raw: Option<String> = self.opt_redis(
+            generation,
+            leased
+                .conn_mut()
+                .hget(&self.leases_key, lease_id.as_str())
+                .await,
+        )?;
         serde_json::from_str(&raw?).ok()
+    }
+
+    async fn zcard_or_zero(&self, leased: &mut CachedConnection, key: &str) -> usize {
+        let generation = leased.generation();
+        self.opt_redis(generation, leased.conn_mut().zcard(key).await)
+            .unwrap_or(0)
     }
 
     fn log_write_failure(
@@ -703,9 +953,9 @@ impl RedisFrontier {
         &self,
         operation: &str,
         queued: &FrontierRequest,
-    ) -> Option<redis::aio::MultiplexedConnection> {
+    ) -> Option<CachedConnection> {
         match self.conn().await {
-            Ok(conn) => Some(conn),
+            Ok(leased) => Some(leased),
             Err(err) => {
                 self.log_write_failure(
                     operation,
@@ -781,9 +1031,10 @@ impl Frontier for RedisFrontier {
         };
         let score = Self::priority_score(&queued);
 
-        let Some(mut conn) = self.acquire_write_conn("push_request", &queued).await else {
+        let Some(mut leased) = self.acquire_write_conn("push_request", &queued).await else {
             return false;
         };
+        let generation = leased.generation();
 
         // `Frontier::push_request` returns `bool`, so duplicates, confirmed
         // rejections, ambiguous network failures, and partial writes all
@@ -798,7 +1049,7 @@ impl Frontier for RedisFrontier {
             .arg(dedup_key)
             .arg(score)
             .arg(member)
-            .query_async(&mut conn)
+            .query_async(leased.conn_mut())
             .await;
 
         match result {
@@ -863,6 +1114,7 @@ impl Frontier for RedisFrontier {
                 }
             },
             Err(err) => {
+                self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request", &queued, &err, true);
                 false
             }
@@ -915,14 +1167,19 @@ impl Frontier for RedisFrontier {
                 );
                 return;
             };
-            let Some(mut conn) = self
+            let Some(mut leased) = self
                 .acquire_write_conn("push_request_force_delayed", &queued)
                 .await
             else {
                 return;
             };
-            let result: redis::RedisResult<()> = conn.zadd(&self.delayed_key, member, score).await;
+            let generation = leased.generation();
+            let result: redis::RedisResult<()> = leased
+                .conn_mut()
+                .zadd(&self.delayed_key, member, score)
+                .await;
             if let Err(err) = result {
+                self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request_force_delayed", &queued, &err, false);
             }
         } else {
@@ -937,51 +1194,60 @@ impl Frontier for RedisFrontier {
                 );
                 return;
             };
-            let Some(mut conn) = self.acquire_write_conn("push_request_force", &queued).await
+            let Some(mut leased) = self.acquire_write_conn("push_request_force", &queued).await
             else {
                 return;
             };
-            let result: redis::RedisResult<()> = conn
+            let generation = leased.generation();
+            let result: redis::RedisResult<()> = leased
+                .conn_mut()
                 .zadd(&self.ready_key, member, Self::priority_score(&queued))
                 .await;
             if let Err(err) = result {
+                self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request_force", &queued, &err, false);
             }
         }
     }
 
     async fn pop_request(&self) -> Option<FrontierRequest> {
-        let mut conn = self.conn().await.ok()?;
-        self.prepare_ready_queue(&mut conn).await.ok()?;
-        let member: Option<String> = redis::cmd("EVAL")
-            .arg(POP_READY_SCRIPT)
-            .arg(1)
-            .arg(&self.ready_key)
-            .query_async(&mut conn)
-            .await
-            .ok()?;
+        let mut leased = self.conn().await.ok()?;
+        self.prepare_ready_queue(&mut leased).await.ok()?;
+        let generation = leased.generation();
+        let member: Option<String> = self.opt_redis(
+            generation,
+            redis::cmd("EVAL")
+                .arg(POP_READY_SCRIPT)
+                .arg(1)
+                .arg(&self.ready_key)
+                .query_async(leased.conn_mut())
+                .await,
+        )?;
         Self::request_from_ready_member(&member?)
     }
 
     async fn lease_request(&self, ttl: Duration) -> Option<FrontierLease> {
-        let mut conn = self.conn().await.ok()?;
-        self.prepare_ready_queue(&mut conn).await.ok()?;
+        let mut leased = self.conn().await.ok()?;
+        self.prepare_ready_queue(&mut leased).await.ok()?;
 
         let id = FrontierLeaseId::new(self.next_id("redis-lease"));
         let expires_at = SystemTime::now() + ttl;
         let expires_at_ms = system_time_to_ms(expires_at)?;
-        let result: Option<(String, u32)> = redis::cmd("EVAL")
-            .arg(LEASE_SCRIPT)
-            .arg(4)
-            .arg(&self.ready_key)
-            .arg(&self.leases_key)
-            .arg(&self.lease_deadlines_key)
-            .arg(&self.delivery_counts_key)
-            .arg(id.as_str())
-            .arg(expires_at_ms)
-            .query_async(&mut conn)
-            .await
-            .ok()?;
+        let generation = leased.generation();
+        let result: Option<(String, u32)> = self.opt_redis(
+            generation,
+            redis::cmd("EVAL")
+                .arg(LEASE_SCRIPT)
+                .arg(4)
+                .arg(&self.ready_key)
+                .arg(&self.leases_key)
+                .arg(&self.lease_deadlines_key)
+                .arg(&self.delivery_counts_key)
+                .arg(id.as_str())
+                .arg(expires_at_ms)
+                .query_async(leased.conn_mut())
+                .await,
+        )?;
 
         let (raw, delivery_count) = result?;
         let request = Self::deserialize_request(&raw)?;
@@ -994,7 +1260,8 @@ impl Frontier for RedisFrontier {
     }
 
     async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        let mut conn = self.conn().await?;
+        let mut leased = self.conn().await?;
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(ACK_SCRIPT)
             .arg(3)
@@ -1002,16 +1269,16 @@ impl Frontier for RedisFrontier {
             .arg(&self.lease_deadlines_key)
             .arg(&self.delivery_counts_key)
             .arg(lease_id.as_str())
-            .query_async::<i64>(&mut conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis ack lease", e))
+            .map_err(|e| self.map_redis_error(generation, "redis ack lease", e))
     }
 
     async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        let mut conn = self.conn().await?;
+        let mut leased = self.conn().await?;
         let Some(lease) = self
-            .lease_payload(lease_id, &mut conn)
+            .lease_payload(lease_id, &mut leased)
             .await
             .and_then(|payload| {
                 Self::deserialize_request(&payload.request).map(|queued| (payload, queued))
@@ -1022,6 +1289,7 @@ impl Frontier for RedisFrontier {
         let Some(member) = self.ready_member(lease.0.request) else {
             return Ok(());
         };
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(RELEASE_SCRIPT)
             .arg(3)
@@ -1031,10 +1299,10 @@ impl Frontier for RedisFrontier {
             .arg(lease_id.as_str())
             .arg(Self::priority_score(&lease.1))
             .arg(member)
-            .query_async::<i64>(&mut conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis release lease", e))
+            .map_err(|e| self.map_redis_error(generation, "redis release lease", e))
     }
 
     async fn dead_letter(
@@ -1042,7 +1310,8 @@ impl Frontier for RedisFrontier {
         lease_id: &FrontierLeaseId,
         reason: DeadLetterReason,
     ) -> Result<(), KumoError> {
-        let mut conn = self.conn().await?;
+        let mut leased = self.conn().await?;
+        let generation = leased.generation();
         redis::cmd("EVAL")
             .arg(DEAD_LETTER_SCRIPT)
             .arg(4)
@@ -1053,10 +1322,10 @@ impl Frontier for RedisFrontier {
             .arg(lease_id.as_str())
             .arg(reason.as_str())
             .arg(now_ms())
-            .query_async::<i64>(&mut conn)
+            .query_async::<i64>(leased.conn_mut())
             .await
             .map(|_| ())
-            .map_err(|e| KumoError::store("redis dead letter", e))
+            .map_err(|e| self.map_redis_error(generation, "redis dead letter", e))
     }
 
     fn supports_leases(&self) -> bool {
@@ -1064,8 +1333,15 @@ impl Frontier for RedisFrontier {
     }
 
     async fn next_ready_delay(&self) -> Option<Duration> {
-        let mut conn = self.conn().await.ok()?;
-        let due: Vec<(String, f64)> = conn.zrange_withscores(&self.delayed_key, 0, 0).await.ok()?;
+        let mut leased = self.conn().await.ok()?;
+        let generation = leased.generation();
+        let due: Vec<(String, f64)> = self.opt_redis(
+            generation,
+            leased
+                .conn_mut()
+                .zrange_withscores(&self.delayed_key, 0, 0)
+                .await,
+        )?;
         let (_, score) = due.into_iter().next()?;
         let score = u64::try_from(score.max(0.0) as u128).ok()?;
         Some(
@@ -1076,12 +1352,12 @@ impl Frontier for RedisFrontier {
     }
 
     async fn len(&self) -> usize {
-        let Ok(mut conn) = self.conn().await else {
+        let Ok(mut leased) = self.conn().await else {
             return 0;
         };
-        self.prepare_ready_queue(&mut conn).await.ok();
-        let queued: usize = conn.zcard(&self.ready_key).await.unwrap_or(0);
-        let delayed: usize = conn.zcard(&self.delayed_key).await.unwrap_or(0);
+        self.prepare_ready_queue(&mut leased).await.ok();
+        let queued = self.zcard_or_zero(&mut leased, &self.ready_key).await;
+        let delayed = self.zcard_or_zero(&mut leased, &self.delayed_key).await;
         queued + delayed
     }
 }
