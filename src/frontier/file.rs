@@ -2,6 +2,7 @@ use std::{
     collections::{HashSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,6 +19,9 @@ use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId};
 
 const DEFAULT_FLUSH_EVERY: usize = 100;
 const BLOOM_CAPACITY: usize = 1_000_000;
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
+static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn system_time_to_ms(time: SystemTime) -> Option<u64> {
     let duration = time.duration_since(UNIX_EPOCH).ok()?;
@@ -126,41 +130,81 @@ fn sync_parent_dir(path: &Path) -> Result<(), KumoError> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, contents: &str) -> Result<(), KumoError> {
-    let tmp_path = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("json")
-    ));
+fn temp_path_for(path: &Path, sequence: u64) -> PathBuf {
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("state"));
+    tmp_name.push(format!(".{}.{sequence}.tmp", std::process::id()));
+    path.with_file_name(tmp_name)
+}
 
-    {
-        let mut tmp = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, std::fs::File), KumoError> {
+    let mut attempt = 0;
+    loop {
+        let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = temp_path_for(path, sequence);
+        match std::fs::OpenOptions::new()
+            .create_new(true)
             .write(true)
             .open(&tmp_path)
-            .map_err(|e| KumoError::store(format!("open {}", tmp_path.display()), e))?;
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_TEMP_CREATE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(KumoError::store(
+                    format!("open {}", tmp_path.display()),
+                    err,
+                ));
+            }
+        }
+    }
+}
+
+/// Atomically replace `path` with `contents` via a newly created temporary file,
+/// `sync_all`, and a single `std::fs::rename` call.
+///
+/// Both Unix (`rename(2)`) and Windows (`MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` and `FileRenameInfoEx` fallback in `std`)
+/// replace an existing regular file without a user-space delete-then-rename
+/// window. If writing, syncing, or renaming fails, any existing destination at
+/// `path` is preserved untouched and only the temporary file created by this
+/// call is removed. Pre-existing stale `*.tmp` files are ignored on load and
+/// left untouched.
+///
+/// Note: Per-file atomic replacement does not make multi-file `flush_to_disk`
+/// snapshots crash-atomic across `queue.json`, `leases.json`,
+/// `dead_letters.json`, and `seen.json`.
+fn atomic_write(path: &Path, contents: &str) -> Result<(), KumoError> {
+    let (tmp_path, mut tmp) = create_unique_temp_file(path)?;
+
+    let write_and_sync = (|| -> Result<(), KumoError> {
         tmp.write_all(contents.as_bytes())
             .map_err(|e| KumoError::store(format!("write {}", tmp_path.display()), e))?;
         tmp.sync_all()
             .map_err(|e| KumoError::store(format!("sync {}", tmp_path.display()), e))?;
+        Ok(())
+    })();
+
+    // Close the file handle before renaming or removing on Windows.
+    drop(tmp);
+
+    if let Err(err) = write_and_sync {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    match std::fs::rename(&tmp_path, path) {
-        Ok(()) => sync_parent_dir(path),
-        Err(_rename_error) if path.exists() => {
-            std::fs::remove_file(path)
-                .map_err(|e| KumoError::store(format!("replace {}", path.display()), e))?;
-            std::fs::rename(&tmp_path, path)
-                .map_err(|e| KumoError::store(format!("rename {}", path.display()), e))?;
-            sync_parent_dir(path)
-        }
-        Err(rename_error) => Err(KumoError::store(
-            format!("rename {}", path.display()),
-            rename_error,
-        )),
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(KumoError::store(format!("rename {}", path.display()), err));
     }
+
+    sync_parent_dir(path)
 }
 
 struct FrontierState {
@@ -242,9 +286,12 @@ impl FrontierState {
 ///
 /// In-memory deduplication, queue, lease, dead-letter, and flush snapshot
 /// operations are serialized under a single lock so concurrent operations and
-/// snapshots never observe torn in-memory state. Persistence still writes the
-/// four JSON files sequentially via temporary files, syncs, and renames, so
-/// in-memory atomicity does not provide crash-atomic multi-file persistence.
+/// snapshots never observe torn in-memory state. Each individual file update
+/// replaces its target via a synced temporary file and a single
+/// `std::fs::rename` without deleting the destination first, while
+/// `flush_to_disk` still writes the four JSON files sequentially. Per-file
+/// atomic replacement therefore does not provide crash-atomic multi-file
+/// persistence.
 ///
 /// The state is flushed every `flush_every` pushes (default: 100) and on lease
 /// lifecycle transitions. Remaining unflushed state is also written when the
