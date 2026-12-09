@@ -96,13 +96,34 @@ pub fn parse_crawl_delay_for_agent(txt: &str, user_agent: &str) -> Option<Durati
     best.map(|(_, delay)| delay)
 }
 
-/// Fetches and caches robots.txt for each domain encountered during a crawl.
+fn normalized_robots_origin(parsed: &url::Url) -> Option<String> {
+    let default_port = match parsed.scheme() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+
+    let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    let scheme = parsed.scheme();
+
+    match parsed.port_or_known_default() {
+        Some(port) if port != default_port => Some(format!("{scheme}://{host}:{port}")),
+        _ => Some(format!("{scheme}://{host}")),
+    }
+}
+
+/// Fetches and caches robots.txt for each HTTP(S) origin encountered during a crawl.
+///
+/// Cache entries are keyed by normalized `(scheme, host, effective port)` origin:
+/// default ports (`:80` for `http`, `:443` for `https`) are omitted, while
+/// non-default ports are preserved.
 ///
 /// Entries expire after a configurable TTL (default: 24 hours), matching the
 /// de-facto standard used by most crawlers. Expired entries are re-fetched
-/// transparently on the next request to that domain.
+/// transparently on the next request to that origin.
 ///
-/// A failed or missing robots.txt is treated as allowing all paths.
+/// A failed or missing robots.txt, or an unsupported/hostless URL, is treated
+/// as allowing all paths.
 pub struct RobotsCache {
     cache: Mutex<HashMap<String, CacheEntry>>,
     user_agent: String,
@@ -124,9 +145,10 @@ impl RobotsCache {
 
     /// Check whether `url` is allowed for this cache's user agent.
     ///
-    /// Fetches robots.txt on the first request to a domain, then reuses the
-    /// cache until the TTL expires. Returns `true` (allowed) if fetching
-    /// robots.txt fails or it is absent.
+    /// Fetches robots.txt on the first request to an HTTP(S) origin, then reuses
+    /// the cache until the TTL expires. Returns `true` (allowed) if fetching
+    /// robots.txt fails, it is absent, or `url` is not a supported HTTP(S) URL
+    /// with a host.
     pub async fn is_allowed(&self, client: &reqwest::Client, url: &str) -> bool {
         let Ok(parsed) = url::Url::parse(url) else {
             return true;
@@ -184,7 +206,7 @@ impl RobotsCache {
         client: &reqwest::Client,
         parsed: &url::Url,
     ) -> Option<CacheEntry> {
-        let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+        let origin = normalized_robots_origin(parsed)?;
 
         // Return cached result if still fresh.
         {
@@ -197,7 +219,7 @@ impl RobotsCache {
         }
 
         // Fetch (or re-fetch after TTL expiry).
-        let robots_url = format!("{}/robots.txt", origin);
+        let robots_url = format!("{origin}/robots.txt");
         let txt = client
             .get(&robots_url)
             .send()
