@@ -290,8 +290,9 @@ enum EnqueueFailureClass {
     /// `SADD` failed after `ZADD NX` inserted the ready member, and
     /// compensating `ZREM` confirmed removal of that newly inserted member.
     ConfirmedCompensated,
-    /// Transport I/O error, timeout, or connection drop occurred after
-    /// dispatch; Redis may or may not have committed the command.
+    /// Transport I/O error, timeout, or connection drop/refusal occurred at
+    /// the command-attempt boundary; command dispatch or execution on Redis
+    /// cannot be ruled out.
     AmbiguousNetwork,
     /// `SADD` failed after `ZADD NX` inserted the ready member and
     /// compensating `ZREM` also failed; a queued member remains without a
@@ -347,13 +348,7 @@ fn classify_redis_write_error(err: &redis::RedisError, is_lua_script: bool) -> E
         | redis::ErrorKind::EmptySentinelList
         | redis::ErrorKind::ClusterConnectionNotFound
         | redis::ErrorKind::RESP3NotSupported => EnqueueFailureClass::ConfirmedPreMutation,
-        redis::ErrorKind::Io => {
-            if err.is_connection_refusal() {
-                EnqueueFailureClass::ConfirmedPreMutation
-            } else {
-                EnqueueFailureClass::AmbiguousNetwork
-            }
-        }
+        redis::ErrorKind::Io => EnqueueFailureClass::AmbiguousNetwork,
         redis::ErrorKind::Server(_) => {
             if !is_lua_script || is_confirmed_pre_execution_server_code(err.code()) {
                 EnqueueFailureClass::ConfirmedPreMutation
@@ -365,9 +360,11 @@ fn classify_redis_write_error(err: &redis::RedisError, is_lua_script: bool) -> E
         | redis::ErrorKind::UnexpectedReturnType
         | redis::ErrorKind::Extension => EnqueueFailureClass::PossiblePartialWrite,
         _ => {
-            if err.is_connection_refusal() {
-                EnqueueFailureClass::ConfirmedPreMutation
-            } else if err.is_io_error() || err.is_timeout() || err.is_connection_dropped() {
+            if err.is_io_error()
+                || err.is_timeout()
+                || err.is_connection_dropped()
+                || err.is_connection_refusal()
+            {
                 EnqueueFailureClass::AmbiguousNetwork
             } else {
                 EnqueueFailureClass::PossiblePartialWrite
@@ -454,11 +451,17 @@ struct RedisLeaseValue {
 ///   connection error, only the matching connection generation is invalidated.
 ///   Subsequent operations coalesce onto a single `PING`-validated reconnect
 ///   attempt instead of spawning parallel handshakes.
-/// - **No blind write replay:** Commands that fail after dispatch are never
-///   replayed automatically and are never reclassified as confirmed
-///   pre-mutation rejections; pre-dispatch connection acquisition/reconnect
-///   failures fail before dispatch (`ConfirmedPreMutation` for writes), while
-///   post-dispatch transport errors remain `AmbiguousNetwork`.
+/// - **No blind write replay & command-attempt boundary:** Pre-attempt
+///   connection acquisition or reconnect failures occur before any command is
+///   submitted and are classified as `ConfirmedPreMutation` for writes. Once a
+///   command attempt begins on the multiplexed connection, an error does not
+///   prove whether bytes were dispatched or whether Redis mutated state;
+///   transport I/O, timeout, and connection drop/refusal errors at the
+///   command-attempt boundary are conservatively classified as
+///   `AmbiguousNetwork`, are never replayed automatically, and are never
+///   reclassified as `ConfirmedPreMutation`. Only explicit server-proven
+///   rejections (`ConfirmedPreMutation` pre-execution errors or
+///   `ConfirmedCompensated`) rule out remote mutation.
 /// - **Limitations:** Under default RESP2 connections, an idle socket closed
 ///   by Redis (`timeout`) is detected on the next dispatched command rather
 ///   than proactively. Multi-step operations (`prepare_ready_queue` +
@@ -878,16 +881,14 @@ impl RedisFrontier {
         &self,
         lease_id: &FrontierLeaseId,
         leased: &mut CachedConnection,
-    ) -> Option<RedisLeaseValue> {
+    ) -> Result<Option<RedisLeaseValue>, KumoError> {
         let generation = leased.generation();
-        let raw: Option<String> = self.opt_redis(
-            generation,
-            leased
-                .conn_mut()
-                .hget(&self.leases_key, lease_id.as_str())
-                .await,
-        )?;
-        serde_json::from_str(&raw?).ok()
+        let raw: Option<String> = leased
+            .conn_mut()
+            .hget(&self.leases_key, lease_id.as_str())
+            .await
+            .map_err(|e| self.map_redis_error(generation, "redis lease payload", e))?;
+        Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
     async fn zcard_or_zero(&self, leased: &mut CachedConnection, key: &str) -> usize {
@@ -1291,7 +1292,7 @@ impl Frontier for RedisFrontier {
         let mut leased = self.conn().await?;
         let Some(lease) = self
             .lease_payload(lease_id, &mut leased)
-            .await
+            .await?
             .and_then(|payload| {
                 Self::deserialize_request(&payload.request).map(|queued| (payload, queued))
             })
