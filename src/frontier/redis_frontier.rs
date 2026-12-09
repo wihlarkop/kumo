@@ -3,6 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rand::Rng;
 use redis::{AsyncCommands, Client};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,112 @@ use crate::{
 use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId};
 
 const REDIS_BATCH_LIMIT: usize = 128;
+
+// Atomically deduplicate and enqueue a pre-serialized ready member.
+//
+// Redis Lua scripts provide single-threaded isolation, not automatic rollback
+// after runtime errors. To preserve the invariant that a failed enqueue never
+// leaves a newly inserted `seen_key` marker without queued work:
+// 1. Validate all arguments and key types via `redis.pcall('TYPE', ...)` and
+//    check `redis.pcall('SISMEMBER', ...)` before any mutation.
+// 2. Insert into `ready_key` first using `ZADD ... NX` and verify the reply is
+//    explicitly `1` (newly inserted) before touching `seen_key` or compensating.
+//    If `ZADD ... NX` returns `0`, never run `SADD` or compensating `ZREM`.
+// 3. Wrap `SADD` in `redis.pcall`. If `SADD` fails, run compensating
+//    `redis.pcall('ZREM', KEYS[2], member)` and inspect its result:
+//    - `1` -> `REJECTED_COMPENSATED` (confirmed rejection after cleanup)
+//    - error table -> `PARTIAL_WRITE` (queued member left without seen marker)
+//    - any other reply -> `PARTIAL_OR_UNKNOWN` (unverified cleanup state)
+const ENQUEUE_SCRIPT: &str = r#"
+local dont_filter = ARGV[1]
+if dont_filter ~= '0' and dont_filter ~= '1' then
+  return { 'REJECTED_PRE_MUTATION', 'ERR invalid dont_filter flag' }
+end
+
+local score = tonumber(ARGV[3])
+if not score or score ~= score or score == math.huge or score == -math.huge then
+  return { 'REJECTED_PRE_MUTATION', 'ERR invalid priority score' }
+end
+
+local member = ARGV[4]
+if not member or member == '' then
+  return { 'REJECTED_PRE_MUTATION', 'ERR empty ready member' }
+end
+
+local ready_type_res = redis.pcall('TYPE', KEYS[2])
+if type(ready_type_res) == 'table' and ready_type_res.err then
+  return { 'REJECTED_PRE_MUTATION', tostring(ready_type_res.err) }
+end
+local ready_type = type(ready_type_res) == 'table' and ready_type_res.ok or nil
+if ready_type ~= 'none' and ready_type ~= 'zset' then
+  return { 'REJECTED_PRE_MUTATION', 'WRONGTYPE ready_key is ' .. tostring(ready_type) }
+end
+
+if dont_filter == '0' then
+  if KEYS[1] == KEYS[2] then
+    return { 'REJECTED_PRE_MUTATION', 'ERR seen_key and ready_key must be distinct' }
+  end
+
+  local seen_type_res = redis.pcall('TYPE', KEYS[1])
+  if type(seen_type_res) == 'table' and seen_type_res.err then
+    return { 'REJECTED_PRE_MUTATION', tostring(seen_type_res.err) }
+  end
+  local seen_type = type(seen_type_res) == 'table' and seen_type_res.ok or nil
+  if seen_type ~= 'none' and seen_type ~= 'set' then
+    return { 'REJECTED_PRE_MUTATION', 'WRONGTYPE seen_key is ' .. tostring(seen_type) }
+  end
+
+  local is_member_res = redis.pcall('SISMEMBER', KEYS[1], ARGV[2])
+  if type(is_member_res) == 'table' and is_member_res.err then
+    return { 'REJECTED_PRE_MUTATION', tostring(is_member_res.err) }
+  end
+  if is_member_res == 1 then
+    return { 'DUPLICATE', '' }
+  end
+  if is_member_res ~= 0 then
+    return { 'REJECTED_PRE_MUTATION', 'ERR unexpected SISMEMBER reply: ' .. tostring(is_member_res) }
+  end
+end
+
+local zadd_res = redis.pcall('ZADD', KEYS[2], 'NX', ARGV[3], member)
+if type(zadd_res) == 'table' and zadd_res.err then
+  return { 'REJECTED_PRE_MUTATION', tostring(zadd_res.err) }
+end
+if zadd_res == 0 then
+  return { 'REJECTED_PRE_MUTATION', 'ERR ready member already exists' }
+end
+if zadd_res ~= 1 then
+  return { 'PARTIAL_OR_UNKNOWN', 'unexpected ZADD NX reply: ' .. tostring(zadd_res) }
+end
+
+if dont_filter == '0' then
+  local sadd_res = redis.pcall('SADD', KEYS[1], ARGV[2])
+  if type(sadd_res) == 'table' and sadd_res.err then
+    local zrem_res = redis.pcall('ZREM', KEYS[2], member)
+    if type(zrem_res) == 'table' and zrem_res.err then
+      return {
+        'PARTIAL_WRITE',
+        'SADD failed (' .. tostring(sadd_res.err) .. '); compensating ZREM failed (' .. tostring(zrem_res.err) .. ')'
+      }
+    elseif zrem_res == 1 then
+      return { 'REJECTED_COMPENSATED', tostring(sadd_res.err) }
+    else
+      return {
+        'PARTIAL_OR_UNKNOWN',
+        'SADD failed (' .. tostring(sadd_res.err) .. '); compensating ZREM returned unexpected reply (' .. tostring(zrem_res) .. ')'
+      }
+    end
+  end
+  if sadd_res ~= 1 then
+    return {
+      'PARTIAL_OR_UNKNOWN',
+      'ZADD NX inserted ready member but SADD returned unexpected reply (' .. tostring(sadd_res) .. ')'
+    }
+  end
+end
+
+return { 'ENQUEUED', '' }
+"#;
 
 const LEASE_SCRIPT: &str = r#"
 local members = redis.call('ZRANGE', KEYS[1], 0, 0)
@@ -154,6 +261,117 @@ fn system_time_from_ms(ms: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms)
 }
 
+fn generate_worker_id() -> String {
+    format!("{:032x}", rand::rng().random::<u128>())
+}
+
+fn redacted_url_target(raw_url: &str) -> String {
+    match url::Url::parse(raw_url) {
+        Ok(parsed) => {
+            let scheme = parsed.scheme();
+            match (parsed.host_str(), parsed.port()) {
+                (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
+                (Some(host), None) => format!("{scheme}://{host}"),
+                (None, _) => format!("{scheme}://<no-host>"),
+            }
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnqueueFailureClass {
+    /// Failed locally or rejected by Redis before any key mutation occurred.
+    ConfirmedPreMutation,
+    /// `SADD` failed after `ZADD NX` inserted the ready member, and
+    /// compensating `ZREM` confirmed removal of that newly inserted member.
+    ConfirmedCompensated,
+    /// Transport I/O error, timeout, or connection drop occurred after
+    /// dispatch; Redis may or may not have committed the command.
+    AmbiguousNetwork,
+    /// `SADD` failed after `ZADD NX` inserted the ready member and
+    /// compensating `ZREM` also failed; a queued member remains without a
+    /// corresponding `seen_key` marker.
+    KnownPartialWrite,
+    /// Post-dispatch response was malformed, unexpected, or returned an
+    /// unverified write/compensation state; cannot be assumed non-mutating.
+    PossiblePartialWrite,
+}
+
+impl EnqueueFailureClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedPreMutation => "confirmed_pre_mutation_rejection",
+            Self::ConfirmedCompensated => "confirmed_compensated_rejection",
+            Self::AmbiguousNetwork => "ambiguous_network_outcome",
+            Self::KnownPartialWrite => "known_partial_write",
+            Self::PossiblePartialWrite => "possible_partial_write",
+        }
+    }
+}
+
+fn is_confirmed_pre_execution_server_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "NOPERM"
+                | "NOAUTH"
+                | "WRONGPASS"
+                | "READONLY"
+                | "LOADING"
+                | "OOM"
+                | "CROSSSLOT"
+                | "CLUSTERDOWN"
+                | "MASTERDOWN"
+                | "TRYAGAIN"
+                | "MOVED"
+                | "ASK"
+                | "BUSY"
+                | "NOSCRIPT"
+                | "WRONGTYPE"
+        )
+    )
+}
+
+fn classify_redis_write_error(err: &redis::RedisError, is_lua_script: bool) -> EnqueueFailureClass {
+    match err.kind() {
+        redis::ErrorKind::InvalidClientConfig
+        | redis::ErrorKind::AuthenticationFailed
+        | redis::ErrorKind::Client
+        | redis::ErrorKind::MasterNameNotFoundBySentinel
+        | redis::ErrorKind::NoValidReplicasFoundBySentinel
+        | redis::ErrorKind::EmptySentinelList
+        | redis::ErrorKind::ClusterConnectionNotFound
+        | redis::ErrorKind::RESP3NotSupported => EnqueueFailureClass::ConfirmedPreMutation,
+        redis::ErrorKind::Io => {
+            if err.is_connection_refusal() {
+                EnqueueFailureClass::ConfirmedPreMutation
+            } else {
+                EnqueueFailureClass::AmbiguousNetwork
+            }
+        }
+        redis::ErrorKind::Server(_) => {
+            if !is_lua_script || is_confirmed_pre_execution_server_code(err.code()) {
+                EnqueueFailureClass::ConfirmedPreMutation
+            } else {
+                EnqueueFailureClass::PossiblePartialWrite
+            }
+        }
+        redis::ErrorKind::Parse
+        | redis::ErrorKind::UnexpectedReturnType
+        | redis::ErrorKind::Extension => EnqueueFailureClass::PossiblePartialWrite,
+        _ => {
+            if err.is_connection_refusal() {
+                EnqueueFailureClass::ConfirmedPreMutation
+            } else if err.is_io_error() || err.is_timeout() || err.is_connection_dropped() {
+                EnqueueFailureClass::AmbiguousNetwork
+            } else {
+                EnqueueFailureClass::PossiblePartialWrite
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RedisDelayedRequest {
     id: String,
@@ -180,6 +398,51 @@ struct RedisLeaseValue {
 /// related keys from `queue_key` for delayed requests, in-progress leases,
 /// lease deadlines, delivery counts, and dead letters.
 ///
+/// Each `RedisFrontier` instance generates a random 128-bit worker identity
+/// included in ready, delayed, lease, reclaim, and legacy-migration IDs to
+/// prevent collisions across concurrent workers and processes.
+///
+/// Deduplicated enqueues (`push` / `push_request`) execute atomically via a
+/// Lua script that validates key types before mutation, inserts into
+/// `ready_key` with `ZADD ... NX` first, and writes `seen_key` only after
+/// confirming the member was newly inserted. If `SADD` fails, a compensating
+/// `ZREM` removes only the newly inserted member and reports whether cleanup
+/// succeeded or left a partial write.
+///
+/// # Deployment Assumptions & Semantics
+///
+/// - **No eviction:** Redis must be configured with `noeviction`; evicting
+///   `seen_key`, `ready_key`, `delayed_key`, or lease keys invalidates
+///   deduplication and durability invariants.
+/// - **No external key mutation:** External clients must not mutate or
+///   overwrite `queue_key`, `seen_key`, or derived frontier keys concurrently.
+/// - **Redis compatibility & key locality:** Requires Redis `>= 3.0.2` (for
+///   `ZADD ... NX` and Lua scripting). In Redis Cluster deployments, `seen_key`
+///   and `queue_key` (with its derived keys) must share a hash slot (for
+///   example via a common `{tag}`).
+/// - **ACL permissions:** Credentials must permit `EVAL`, `TYPE`, `SISMEMBER`,
+///   `ZADD`, `ZREM`, and `SADD` (plus lease/queue commands) on all frontier keys;
+///   denying `ZREM` while allowing `ZADD` produces partial writes on `SADD`
+///   failure.
+/// - **Mixed legacy workers:** Existing persisted Redis records remain
+///   readable without schema migration, but legacy workers without `worker_id`
+///   or atomic enqueue remain subject to ID collisions and split-write races
+///   until all workers are upgraded.
+/// - **Delivery guarantees:** Kumo does **not** guarantee distributed
+///   exactly-once delivery; ambiguous network failures, failed compensation,
+///   lease expiry, and `push_force` retries yield at-least-once behavior on
+///   healthy Redis and may drop or duplicate work under severe outages.
+///
+/// # Error-Reporting Limitations
+///
+/// Because [`Frontier::push`] and [`Frontier::push_request`] return `bool`,
+/// callers cannot distinguish a duplicate rejection from a confirmed
+/// pre-mutation rejection, a confirmed compensated rejection, an ambiguous
+/// network outcome, or a known/possible partial write; all non-confirmed
+/// outcomes return `false` and log structured diagnostics. Similarly,
+/// [`Frontier::push_force`] and [`Frontier::push_request_force`] return `()`
+/// and log classified failures instead of propagating a `Result`.
+///
 /// Supports both standard Redis (`redis://`) and TLS connections (`rediss://`).
 ///
 /// # Example
@@ -205,6 +468,7 @@ pub struct RedisFrontier {
     lease_deadlines_key: String,
     delivery_counts_key: String,
     dead_letters_key: String,
+    worker_id: String,
     sequence: AtomicU64,
 }
 
@@ -238,6 +502,7 @@ impl RedisFrontier {
             dead_letters_key: format!("{queue_key}:dead_letters"),
             queue_key,
             seen_key: seen_key.into(),
+            worker_id: generate_worker_id(),
             sequence: AtomicU64::new(0),
         })
     }
@@ -268,7 +533,7 @@ impl RedisFrontier {
 
     fn next_id(&self, prefix: &str) -> String {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{}-{sequence:020}", now_ms())
+        format!("{prefix}-{}-{sequence:020}-{}", now_ms(), self.worker_id)
     }
 
     fn serialize_request(queued: &FrontierRequest) -> Option<String> {
@@ -368,6 +633,92 @@ impl RedisFrontier {
         let raw: Option<String> = conn.hget(&self.leases_key, lease_id.as_str()).await.ok()?;
         serde_json::from_str(&raw?).ok()
     }
+
+    fn log_write_failure(
+        &self,
+        operation: &str,
+        queued: &FrontierRequest,
+        outcome: EnqueueFailureClass,
+        category: &str,
+        code: &str,
+        detail: &str,
+    ) {
+        let target = redacted_url_target(queued.request().url());
+        let depth = queued.depth();
+        let retry_count = queued.retry_count();
+        match outcome {
+            EnqueueFailureClass::KnownPartialWrite | EnqueueFailureClass::PossiblePartialWrite => {
+                tracing::error!(
+                    operation,
+                    queue_key = %self.queue_key,
+                    target = %target,
+                    depth,
+                    retry_count,
+                    outcome = outcome.as_str(),
+                    category,
+                    code,
+                    detail,
+                    "redis frontier write ended in partial or unverified state"
+                );
+            }
+            EnqueueFailureClass::ConfirmedPreMutation
+            | EnqueueFailureClass::ConfirmedCompensated
+            | EnqueueFailureClass::AmbiguousNetwork => {
+                tracing::warn!(
+                    operation,
+                    queue_key = %self.queue_key,
+                    target = %target,
+                    depth,
+                    retry_count,
+                    outcome = outcome.as_str(),
+                    category,
+                    code,
+                    detail,
+                    "redis frontier write did not confirm completion"
+                );
+            }
+        }
+    }
+
+    fn log_redis_write_error(
+        &self,
+        operation: &str,
+        queued: &FrontierRequest,
+        err: &redis::RedisError,
+        is_lua_script: bool,
+    ) {
+        let outcome = classify_redis_write_error(err, is_lua_script);
+        let detail = err.to_string();
+        self.log_write_failure(
+            operation,
+            queued,
+            outcome,
+            err.category(),
+            err.code().unwrap_or("none"),
+            &detail,
+        );
+    }
+
+    async fn acquire_write_conn(
+        &self,
+        operation: &str,
+        queued: &FrontierRequest,
+    ) -> Option<redis::aio::MultiplexedConnection> {
+        match self.conn().await {
+            Ok(conn) => Some(conn),
+            Err(err) => {
+                self.log_write_failure(
+                    operation,
+                    queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "connection",
+                    "none",
+                    &err.to_string(),
+                );
+                None
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -396,45 +747,155 @@ impl Frontier for RedisFrontier {
     }
 
     async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        let Ok(mut conn) = self.conn().await else {
-            return false;
-        };
-        let added: i64 = if request.dont_filter_enabled() {
-            1
-        } else {
-            conn.sadd(&self.seen_key, request.dedup_key())
-                .await
-                .unwrap_or(0)
-        };
-        if !request.dont_filter_enabled() && added == 0 {
-            return false;
-        }
-
+        // Serialize and build the ready member before touching Redis so local
+        // encoding errors never mutate Redis state.
         let queued = FrontierRequest::new(request, depth, 0);
         let Some(entry) = Self::serialize_request(&queued) else {
+            self.log_write_failure(
+                "push_request",
+                &queued,
+                EnqueueFailureClass::ConfirmedPreMutation,
+                "serialization",
+                "none",
+                "failed to serialize request before enqueue",
+            );
             return false;
         };
         let Some(member) = self.ready_member(entry) else {
+            self.log_write_failure(
+                "push_request",
+                &queued,
+                EnqueueFailureClass::ConfirmedPreMutation,
+                "serialization",
+                "none",
+                "failed to serialize ready member before enqueue",
+            );
             return false;
         };
-        let _: () = conn
-            .zadd(&self.ready_key, member, Self::priority_score(&queued))
-            .await
-            .unwrap_or(());
-        true
+
+        let dont_filter = queued.request().dont_filter_enabled();
+        let dedup_key = if dont_filter {
+            ""
+        } else {
+            queued.request().dedup_key()
+        };
+        let score = Self::priority_score(&queued);
+
+        let Some(mut conn) = self.acquire_write_conn("push_request", &queued).await else {
+            return false;
+        };
+
+        // `Frontier::push_request` returns `bool`, so duplicates, confirmed
+        // rejections, ambiguous network failures, and partial writes all
+        // return `false`; never return `true` unless Redis explicitly confirms
+        // `"ENQUEUED"`.
+        let result: redis::RedisResult<(String, String)> = redis::cmd("EVAL")
+            .arg(ENQUEUE_SCRIPT)
+            .arg(2)
+            .arg(&self.seen_key)
+            .arg(&self.ready_key)
+            .arg(if dont_filter { "1" } else { "0" })
+            .arg(dedup_key)
+            .arg(score)
+            .arg(member)
+            .query_async(&mut conn)
+            .await;
+
+        match result {
+            Ok((status, detail)) => match status.as_str() {
+                "ENQUEUED" => true,
+                "DUPLICATE" => false,
+                "REJECTED_PRE_MUTATION" => {
+                    self.log_write_failure(
+                        "push_request",
+                        &queued,
+                        EnqueueFailureClass::ConfirmedPreMutation,
+                        "lua_script",
+                        "none",
+                        &detail,
+                    );
+                    false
+                }
+                "REJECTED_COMPENSATED" => {
+                    self.log_write_failure(
+                        "push_request",
+                        &queued,
+                        EnqueueFailureClass::ConfirmedCompensated,
+                        "lua_script",
+                        "none",
+                        &detail,
+                    );
+                    false
+                }
+                "PARTIAL_WRITE" => {
+                    self.log_write_failure(
+                        "push_request",
+                        &queued,
+                        EnqueueFailureClass::KnownPartialWrite,
+                        "lua_script",
+                        "none",
+                        &detail,
+                    );
+                    false
+                }
+                "PARTIAL_OR_UNKNOWN" => {
+                    self.log_write_failure(
+                        "push_request",
+                        &queued,
+                        EnqueueFailureClass::PossiblePartialWrite,
+                        "lua_script",
+                        "none",
+                        &detail,
+                    );
+                    false
+                }
+                unexpected => {
+                    let msg = format!("unexpected enqueue status `{unexpected}`: {detail}");
+                    self.log_write_failure(
+                        "push_request",
+                        &queued,
+                        EnqueueFailureClass::PossiblePartialWrite,
+                        "lua_script",
+                        "none",
+                        &msg,
+                    );
+                    false
+                }
+            },
+            Err(err) => {
+                self.log_redis_write_error("push_request", &queued, &err, true);
+                false
+            }
+        }
     }
 
     async fn push_request_force(&self, queued: FrontierRequest) {
-        let Ok(mut conn) = self.conn().await else {
-            return;
-        };
+        // Serialize and prepare payloads before opening a Redis connection.
+        // `Frontier::push_request_force` returns `()`, so failures are logged
+        // rather than propagated to callers.
         let Some(entry) = Self::serialize_request(&queued) else {
+            self.log_write_failure(
+                "push_request_force",
+                &queued,
+                EnqueueFailureClass::ConfirmedPreMutation,
+                "serialization",
+                "none",
+                "failed to serialize request before forced enqueue",
+            );
             return;
         };
 
         let scheduled_at = queued.scheduled_at().and_then(system_time_to_ms);
-        if scheduled_at.is_some_and(|scheduled_at| scheduled_at > now_ms()) {
+        if let Some(score) = scheduled_at.filter(|&scheduled_at| scheduled_at > now_ms()) {
             let Some(ready_member) = self.ready_member(entry.clone()) else {
+                self.log_write_failure(
+                    "push_request_force_delayed",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "serialization",
+                    "none",
+                    "failed to serialize ready member before delayed enqueue",
+                );
                 return;
             };
             let delayed = RedisDelayedRequest {
@@ -443,20 +904,49 @@ impl Frontier for RedisFrontier {
                 priority_score: Self::priority_score(&queued),
                 ready_member,
             };
-            if let (Some(score), Ok(member)) = (scheduled_at, serde_json::to_string(&delayed)) {
-                let _: () = conn
-                    .zadd(&self.delayed_key, member, score)
-                    .await
-                    .unwrap_or(());
+            let Ok(member) = serde_json::to_string(&delayed) else {
+                self.log_write_failure(
+                    "push_request_force_delayed",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "serialization",
+                    "none",
+                    "failed to serialize delayed member before enqueue",
+                );
+                return;
+            };
+            let Some(mut conn) = self
+                .acquire_write_conn("push_request_force_delayed", &queued)
+                .await
+            else {
+                return;
+            };
+            let result: redis::RedisResult<()> = conn.zadd(&self.delayed_key, member, score).await;
+            if let Err(err) = result {
+                self.log_redis_write_error("push_request_force_delayed", &queued, &err, false);
             }
         } else {
             let Some(member) = self.ready_member(entry) else {
+                self.log_write_failure(
+                    "push_request_force",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "serialization",
+                    "none",
+                    "failed to serialize ready member before forced enqueue",
+                );
                 return;
             };
-            let _: () = conn
+            let Some(mut conn) = self.acquire_write_conn("push_request_force", &queued).await
+            else {
+                return;
+            };
+            let result: redis::RedisResult<()> = conn
                 .zadd(&self.ready_key, member, Self::priority_score(&queued))
-                .await
-                .unwrap_or(());
+                .await;
+            if let Err(err) = result {
+                self.log_redis_write_error("push_request_force", &queued, &err, false);
+            }
         }
     }
 
