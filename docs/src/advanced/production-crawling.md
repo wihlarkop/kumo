@@ -13,6 +13,8 @@ repeatable audit trail.
 
 `FileFrontier` requires `features = ["persistence"]`.
 
+> **Note:** `stats_checkpoint(...)` and `store_buffer(...)` in the snippet below are available on `main` (unreleased) and are not yet part of published `kumo 0.5.0` on crates.io.
+
 ```rust
 use std::time::Duration;
 

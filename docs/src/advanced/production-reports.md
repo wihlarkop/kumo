@@ -16,7 +16,7 @@ Reports keep the raw counters and derived health signals together. The raw
 counters tell you what happened; the derived helpers make common alerts easy to
 write without duplicating rate math in every crawler.
 
-For long-running crawls, enable checkpointed reports so Kumo periodically writes
+For long-running crawls, on `main` (unreleased; not yet in published `kumo 0.5.0`) you can enable checkpointed reports so Kumo periodically writes
 the current report snapshot and overwrites it again when the crawl finishes:
 
 ```rust
@@ -54,10 +54,10 @@ For `run_all()`, Kumo writes a JSON array with one report per spider.
 | `deduped` | Requests dropped by fingerprint deduplication |
 | `retries` | Retry attempts scheduled by retry policy or spider error policy |
 | `retry_exhausted` | Requests that still failed after retry capacity was used |
-| `retry_summary()` | Retry attempts, exhausted retries, retry pressure, exhaustion, and exhausted-failure rates |
-| `browser_fallbacks` | Requests retried through the browser fallback path |
-| `browser_fallback_successes` | Browser fallback attempts that returned a rendered response |
-| `browser_fallback_failures` | Browser fallback attempts that failed and kept the original HTTP response |
+| `retry_summary()` | Retry attempts, exhausted retries, retry pressure, exhaustion, and exhausted-failure rates (`main` / unreleased) |
+| `browser_fallbacks` | Requests retried through the browser fallback path (`main` / unreleased) |
+| `browser_fallback_successes` | Browser fallback attempts that returned a rendered response (`main` / unreleased) |
+| `browser_fallback_failures` | Browser fallback attempts that failed and kept the original HTTP response (`main` / unreleased) |
 | `robots_blocked` | Requests blocked by robots.txt |
 | `stop_reason` | Why the crawl stopped |
 | `pages_per_second()` | Crawl throughput |
@@ -66,8 +66,8 @@ For `run_all()`, Kumo writes a JSON array with one report per spider.
 | `error_rate()` | Permanent failures divided by completed and failed requests |
 | `success_rate()` | Completed requests divided by completed and failed requests |
 | `retry_exhaustion_rate()` | Retry-exhausted requests divided by retry attempts |
-| `timings` | Cumulative successful-request phase timings for bottleneck diagnosis |
-| `store` | Store-buffer queue/write counters when `store_buffer()` is enabled |
+| `timings` | Cumulative successful-request phase timings for bottleneck diagnosis (`main` / unreleased) |
+| `store` | Store-buffer queue/write counters when `store_buffer()` is enabled (`main` / unreleased) |
 
 The JSON export uses the same names in snake_case, including derived fields such
 as `pages_per_second`, `error_rate`, `retry_exhaustion_rate`,

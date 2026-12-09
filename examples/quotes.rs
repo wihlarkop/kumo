@@ -68,9 +68,7 @@ async fn main() -> Result<(), KumoError> {
 
     let stats = CrawlEngine::builder()
         .concurrency(5)
-        .middleware(
-            DefaultHeaders::new().user_agent("kumo/0.2 (+https://github.com/wihlarkop/kumo)"),
-        )
+        .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
         .store(JsonlStore::new("quotes.jsonl")?)
         .run(QuotesSpider)
         .await?;

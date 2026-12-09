@@ -5,7 +5,7 @@ The `browser` feature uses headless Chromium (via `chromiumoxide`) to fetch page
 ## Installation
 
 ```toml
-kumo = { version = "0.2", features = ["browser"] }
+kumo = { version = "0.5", features = ["browser"] }
 ```
 
 Chrome or Chromium must be available on the machine running the crawler. Use `BrowserConfig::executable(...)` when you need to point kumo at a specific binary.
@@ -23,9 +23,9 @@ CrawlEngine::builder()
 
 `parse()` receives the fully-rendered HTML — `res.css()` works on JS-generated content.
 
-## HTTP-First Browser Fallback
+## HTTP-First Browser Fallback _(unreleased on `main`)_
 
-For production crawls, prefer HTTP first and only pay the browser cost when a
+On `main` (unreleased; not yet in published `kumo 0.5.0`), for production crawls, prefer HTTP first and only pay the browser cost when a
 page looks JavaScript-gated:
 
 ```rust

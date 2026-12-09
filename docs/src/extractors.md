@@ -24,7 +24,7 @@ let inner = el.css(".body").first()
     .map(|e| e.inner_html());
 ```
 
-For selectors used thousands of times in a hot extraction loop, compile once
+For selectors used thousands of times in a hot extraction loop, on `main` (unreleased; not yet in published `kumo 0.5.0`) you can compile once
 and reuse the value to bypass the global string-selector cache lookup:
 
 ```rust
@@ -43,7 +43,7 @@ recommended default unless profiling shows selector lookup overhead matters.
 Requires `features = ["xpath"]`.
 
 ```toml
-kumo = { version = "0.2", features = ["xpath"] }
+kumo = { version = "0.5", features = ["xpath"] }
 ```
 
 ```rust
@@ -74,7 +74,7 @@ let digits: Vec<String> = el.re(r"\d+");
 Requires `features = ["jsonpath"]`.
 
 ```toml
-kumo = { version = "0.2", features = ["jsonpath"] }
+kumo = { version = "0.5", features = ["jsonpath"] }
 ```
 
 ```rust
@@ -87,10 +87,15 @@ Use for JSON API responses where CSS/XPath would be meaningless.
 
 ## `#[derive(Extract)]`
 
-Requires `features = ["derive"]`. Generates CSS-based extraction boilerplate from field annotations.
+Requires `features = ["derive"]` (plus direct `async-trait` and `serde` dependencies, and `serde_json` if using `llm_fallback`, until [#161](https://github.com/wihlarkop/kumo/issues/161) is resolved). Generates CSS-based extraction boilerplate from field annotations.
 
 ```toml
-kumo = { version = "0.2", features = ["derive"] }
+[dependencies]
+kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+# Required when using #[extract(llm_fallback = "...")] until #161 is resolved:
+# serde_json = "1"
 ```
 
 ```rust
@@ -102,20 +107,17 @@ struct Product {
     name: String,
 
     #[extract(css = "span.price", attr = "data-amount")]
-    price: f64,
+    price: String,
 
     #[extract(css = "div.description")]
     description: Option<String>,  // None if selector finds nothing
-
-    #[extract(css = ".tag")]
-    tags: Vec<String>,
 }
 
 // In parse():
 let product = Product::extract_from(el, None).await?;
 ```
 
-The derive macro calls `.text()` by default; use `attr = "..."` to extract an HTML attribute instead. It supports `String`, numeric scalars, `bool`, `Option<T>`, and `Vec<T>` for those scalar types.
+The derive macro calls `.text()` by default; use `attr = "..."` to extract an HTML attribute instead. Published `kumo 0.5.0` (`kumo-derive 0.1.3`) supports `String` and `Option<String>` fields; `main` (unreleased) also supports numeric scalars, `bool`, `Option<T>`, `Vec<T>`, and nested `Extract` structs (see [`#[derive(Extract)]`](derive.md)).
 
 ## LLM Extraction
 
@@ -124,7 +126,7 @@ Requires one of: `features = ["claude"]`, `features = ["openai"]`, `features = [
 LLM extraction uses a language model to parse unstructured HTML into a typed struct — no selectors needed.
 
 ```toml
-kumo = { version = "0.2", features = ["claude"] }
+kumo = { version = "0.5", features = ["claude"] }
 ```
 
 ```rust

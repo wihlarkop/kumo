@@ -29,7 +29,9 @@ cargo run --example books
 ### `books_derive.rs` - derive-based extraction
 
 Uses `#[derive(Extract)]` instead of manual CSS selector code, including
-numeric parsing and list fields.
+numeric parsing and list fields (`f64` and `Vec<String>` require `main`;
+published `kumo 0.5.0` / `kumo-derive 0.1.3` supports `String` and
+`Option<String>`).
 
 ```bash
 cargo run --example books_derive --features derive
@@ -60,6 +62,15 @@ Demonstrates XPath extraction.
 
 ```bash
 cargo run --example xpath --features xpath
+```
+
+### `compiled_selectors.rs` - precompiled CSS selectors
+
+Demonstrates compiling `CssSelector` values once and reusing them with
+`css_with(...)` (`main` / unreleased).
+
+```bash
+cargo run --example compiled_selectors
 ```
 
 ## Middleware
@@ -143,6 +154,23 @@ metrics, and JSONL output.
 
 ```bash
 cargo run --example production_crawler --features persistence
+```
+
+### `crawl_events.rs` - typed lifecycle events
+
+Subscribes to typed crawl lifecycle events with `.event_channel()` using
+`MockFetcher` (no network required).
+
+```bash
+cargo run --example crawl_events
+```
+
+### `crawl_hooks.rs` - crawl lifecycle hooks
+
+Registers an async `CrawlHook` using `MockFetcher` (no network required).
+
+```bash
+cargo run --example crawl_hooks
 ```
 
 ### `http_cache.rs` - HTTP cache

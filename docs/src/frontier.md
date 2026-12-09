@@ -34,7 +34,7 @@ flushed by the engine before shutdown. It preserves request method, headers,
 body, priority, metadata, retry count, delayed retry timing, and dedup state.
 
 ```toml
-kumo = { version = "0.2", features = ["persistence"] }
+kumo = { version = "0.5", features = ["persistence"] }
 ```
 
 ```rust
@@ -54,7 +54,7 @@ temporary files, and then replaces `queue.json` and `seen.json` on flush. On
 Unix platforms it also best-effort syncs the frontier directory after each
 replace. Stale `*.tmp` files from an interrupted flush are ignored on resume.
 
-`FileFrontier` also persists leased in-flight requests. If a process restarts
+`FileFrontier` on `main` (unreleased; published `kumo 0.5.0` persists `queue.json` and `seen.json` only) also persists leased in-flight requests. If a process restarts
 with entries in `leases.json`, Kumo conservatively moves those requests back to
 the pending queue when the frontier opens. This gives at-least-once recovery:
 a recovered request may run again, but it is not silently lost.
@@ -91,7 +91,7 @@ Requires `features = ["redis-frontier"]`. Distributes the request queue across
 multiple processes via Redis.
 
 ```toml
-kumo = { version = "0.2", features = ["redis-frontier"] }
+kumo = { version = "0.5", features = ["redis-frontier"] }
 ```
 
 ```rust
@@ -112,7 +112,7 @@ CrawlEngine::builder()
 Multiple processes can use the same Redis queue and seen keys. They share the
 queue and deduplication set.
 
-`RedisFrontier` also stores delayed requests, in-progress leases, lease
+On `main` (unreleased; not yet in published `kumo 0.5.0`), `RedisFrontier` also stores delayed requests, in-progress leases, lease
 deadlines, delivery counts, and dead letters in Redis keys derived from the
 queue key. Delayed retry requests are kept in a Redis sorted set until their
 scheduled time, so workers do not repeatedly pop and requeue future work.
@@ -179,9 +179,9 @@ individual request. This is useful for deliberate revisits such as retrying a
 page after a state change or fetching the same endpoint with a different
 request body.
 
-## Lease API Foundation
+## Lease API Foundation _(unreleased on `main`)_
 
-`Frontier` includes a lease/dead-letter API for durable frontier
+On `main` (unreleased; not yet in published `kumo 0.5.0`), `Frontier` includes a lease/dead-letter API for durable frontier
 implementations:
 
 - `lease_request(ttl)` leases the next request for in-flight processing.

@@ -26,7 +26,7 @@ cargo run --example books
 
 ### `books_derive.rs` - `#[derive(Extract)]`
 
-Same as `books.rs` but uses `#[derive(Extract)]` with field annotations instead of manual CSS selectors.
+Same as `books.rs` but uses `#[derive(Extract)]` with field annotations instead of manual CSS selectors (`f64` and `Vec<String>` fields in this repository example use `main`'s unreleased `kumo-derive` additions; published `kumo 0.5.0` / `kumo-derive 0.1.3` supports `String` and `Option<String>`).
 
 ```bash
 cargo run --example books_derive --features derive
@@ -60,6 +60,14 @@ Demonstrates XPath selectors on an HTML response using the `xpath` feature.
 
 ```bash
 cargo run --example xpath --features xpath
+```
+
+### `compiled_selectors.rs` - precompiled CSS selectors
+
+Demonstrates compiling `CssSelector` values once and reusing them with `css_with(...)` (`main` / unreleased).
+
+```bash
+cargo run --example compiled_selectors
 ```
 
 ## Middleware
