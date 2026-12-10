@@ -149,7 +149,7 @@ impl ManagedHttp {
                     .read_response(response, request, effective_url, sent_at, network_time)
                     .await;
                 drop(permit);
-                return Ok(result?);
+                return result.map_err(ManagedFailure::Error);
             };
 
             network_time = network_time.saturating_add(sent_at.elapsed());

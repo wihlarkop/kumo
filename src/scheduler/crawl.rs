@@ -14,7 +14,7 @@ use crate::{
 
 use super::{fingerprint::FingerprintPolicy, policy::PolitenessPolicy};
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct DomainState {
     in_flight: usize,
     next_available_at: Option<Instant>,
