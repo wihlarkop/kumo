@@ -81,22 +81,21 @@ jobs:
           EVENT_REF: ${{ github.ref }}
           EVENT_REF_NAME: ${{ github.ref_name }}
           EVENT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_CRATE: ${{ inputs.crate }}
           DRY_RUN_ONLY: ${{ inputs.dry_run_only }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import hashlib
-          import io
           import json
           import os
           import re
           import subprocess
-          import tarfile
           import tomllib
           import urllib.error
           import urllib.request
-          from pathlib import Path, PurePosixPath
+          from pathlib import Path
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, request, response, code, message, headers, new_url):
@@ -143,29 +142,23 @@ jobs:
               except (ValueError, UnicodeError) as error:
                   fail(f"malformed registry JSON from {url}: {error}")
 
-          def version_parts(value):
-              match = re.fullmatch(
-                  r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-                  r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-                  r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?",
-                  value,
-              )
+          MIN_COMPATIBLE_DERIVE = (0, 2, 0)
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
               if not match:
-                  fail(f"ambiguous or unsupported semver value: {value}")
-              prerelease = match.group(4)
-              if prerelease and any(part.isdigit() and len(part) > 1 and part.startswith("0") for part in prerelease.split(".")):
-                  fail(f"invalid numeric prerelease identifier in semver value: {value}")
-              return tuple(map(int, match.groups()[:3]))
+                  fail(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  fail(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
 
           def requirement_matches(requirement, version):
-              match = re.fullmatch(r"\s*(\^|=)?\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*", requirement)
-              if not match:
-                  fail(f"ambiguous or unsupported Cargo version requirement: {requirement}")
-              operator, floor_text = match.groups()
-              candidate = version_parts(version)
-              floor = version_parts(floor_text)
-              if operator == "=":
-                  return version == floor_text
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
               if candidate < floor:
                   return False
               if floor[0] > 0:
@@ -173,55 +166,6 @@ jobs:
               if floor[1] > 0:
                   return candidate[:2] == floor[:2]
               return candidate[:3] == floor[:3]
-
-          def stable_versions(crate):
-              all_versions = []
-              page = 1
-              total = None
-              while total is None or len(all_versions) < total:
-                  payload = fetch_json(
-                      f"https://crates.io/api/v1/crates/{crate}/versions?page={page}&per_page=100"
-                  )
-                  if not isinstance(payload, dict) or not isinstance(payload.get("versions"), list):
-                      fail(f"malformed version metadata for {crate} page {page}")
-                  metadata = payload.get("meta")
-                  if not isinstance(metadata, dict) or type(metadata.get("total")) is not int:
-                      fail(f"missing or ambiguous version count for {crate}")
-                  if total is None:
-                      total = metadata["total"]
-                      if total < 1:
-                          fail(f"empty version metadata for {crate}")
-                  elif metadata["total"] != total:
-                      fail(f"version count changed while reading registry metadata for {crate}")
-                  expected_count = min(100, total - len(all_versions))
-                  if len(payload["versions"]) != expected_count:
-                      fail(f"incomplete or ambiguous version page {page} for {crate}")
-                  all_versions.extend(payload["versions"])
-                  page += 1
-                  if page > 1001:
-                      fail(f"version metadata pagination limit exceeded for {crate}")
-              stable = []
-              seen = set()
-              for item in all_versions:
-                  if not isinstance(item, dict) or not isinstance(item.get("yanked"), bool):
-                      fail(f"ambiguous version metadata for {crate}")
-                  version = item.get("num")
-                  if not isinstance(version, str):
-                      fail(f"missing version number in registry metadata for {crate}")
-                  version_parts(version)
-                  if version in seen:
-                      fail(f"duplicate version metadata for {crate}@{version}")
-                  seen.add(version)
-                  if "-" not in version:
-                      stable.append((version_parts(version), version, item["yanked"]))
-              return sorted(stable, key=lambda record: record[0])
-
-          def latest_stable(crate):
-              stable = stable_versions(crate)
-              available = [record for record in stable if not record[2]]
-              if not available:
-                  fail(f"no non-yanked stable registry version found for {crate}")
-              return max(available, key=lambda record: record[0])[1]
 
           def registry_version(crate, version):
               url = f"https://crates.io/api/v1/crates/{crate}/{version}"
@@ -235,41 +179,16 @@ jobs:
                   fail(f"registry identity mismatch for {crate}@{version}")
               return record
 
-          def published_core_derive_requirement():
-              core_version = latest_stable("kumo")
-              url = f"https://crates.io/api/v1/crates/kumo/{core_version}/dependencies"
-              payload = fetch_json(url)
-              if not isinstance(payload, dict) or not isinstance(payload.get("dependencies"), list):
-                  fail(f"malformed dependency metadata for kumo@{core_version}")
-              deps = [dep for dep in payload["dependencies"] if isinstance(dep, dict) and dep.get("crate_id") == "kumo-derive"]
-              if len(deps) != 1 or not isinstance(deps[0].get("req"), str):
-                  fail(f"missing or ambiguous kumo-derive requirement in published kumo@{core_version}")
-              return core_version, deps[0]["req"]
-
-          def published_derive_uses_private_support(version):
-              url = f"https://static.crates.io/crates/kumo-derive/kumo-derive-{version}.crate"
-              archive_bytes = fetch_exact(url, max_bytes=20_000_000)
-              try:
-                  with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
-                      expected = f"kumo-derive-{version}/"
-                      manifest_members = [m for m in archive.getmembers() if m.name == expected + "Cargo.toml"]
-                      source_members = [m for m in archive.getmembers() if m.name == expected + "src/lib.rs"]
-                      if len(manifest_members) != 1 or len(source_members) != 1:
-                          fail(f"ambiguous source archive for kumo-derive@{version}")
-                      if sum(max(member.size, 0) for member in archive.getmembers()) > 20_000_000:
-                          fail(f"oversized source archive for kumo-derive@{version}")
-                      manifest_file = archive.extractfile(manifest_members[0])
-                      source_file = archive.extractfile(source_members[0])
-                      if manifest_file is None or source_file is None:
-                          fail(f"malformed source archive for kumo-derive@{version}")
-                      published_manifest = tomllib.loads(manifest_file.read().decode("utf-8"))
-                      source = source_file.read().decode("utf-8")
-              except (tarfile.TarError, UnicodeError, ValueError) as error:
-                  fail(f"malformed source archive for kumo-derive@{version}: {error}")
-              package = published_manifest.get("package", {})
-              if package.get("name") != "kumo-derive" or package.get("version") != version:
-                  fail(f"published derive archive identity mismatch for {version}")
-              return "::kumo::__private" in source
+          def verify_main_ancestry(candidate_sha):
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{candidate_sha}...main"
+              ], text=True))
+              base_sha = (comparison.get("base_commit") or {}).get("sha")
+              main_sha = (comparison.get("head_commit") or {}).get("sha")
+              merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
+              if (base_sha != candidate_sha or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
+                      or merge_base_sha != candidate_sha or comparison.get("status") not in {"ahead", "identical"}):
+                  fail("candidate is not reachable from the actual main ref")
 
           event = os.environ["EVENT_NAME"]
           ref = os.environ["EVENT_REF"]
@@ -277,6 +196,7 @@ jobs:
           sha = os.environ["EVENT_SHA"]
           if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
               fail("checkout does not match the event SHA")
+          verify_main_ancestry(sha)
 
           root_manifest_path = Path("Cargo.toml").resolve()
           derive_manifest_path = Path("kumo-derive/Cargo.toml").resolve()
@@ -315,7 +235,11 @@ jobs:
           core_package = package_for_manifest(root_manifest_path, "kumo", core_version)
           derive_package = package_for_manifest(derive_manifest_path, "kumo-derive", derive_version)
           derive_deps = [dep for dep in core_package.get("dependencies", []) if dep.get("name") == "kumo-derive"]
-          if len(derive_deps) != 1 or Path(derive_deps[0].get("path", "")).resolve() != derive_manifest_path:
+          dependency_path = derive_deps[0].get("path") if len(derive_deps) == 1 else None
+          if (not isinstance(dependency_path, str) or not dependency_path
+                  or derive_deps[0].get("source") is not None
+                  or not Path(dependency_path).is_dir()
+                  or Path(dependency_path).resolve() != derive_manifest_path.parent):
               fail("Cargo metadata does not resolve the unique core derive dependency to the workspace member")
           if not requirement_matches(derive_requirement, derive_version):
               fail("core derive requirement does not include the locked workspace derive version")
@@ -376,59 +300,19 @@ jobs:
           compatibility_reason = "not-applicable"
           derive_source = Path("kumo-derive/src/lib.rs").read_text(encoding="utf-8")
           if "::kumo::__private" in derive_source:
-              published_derive_version = latest_stable("kumo-derive")
-              published_source_uses_private = published_derive_uses_private_support(published_derive_version)
-              if not published_source_uses_private:
-                  published_core_version, published_core_requirement = published_core_derive_requirement()
-                  root_accepts_legacy_derive = requirement_matches(derive_requirement, published_derive_version)
-                  old_core_accepts_candidate = requirement_matches(published_core_requirement, derive_version)
-                  compatibility_ok = not (root_accepts_legacy_derive or old_core_accepts_candidate)
-                  if compatibility_ok:
-                      compatibility_reason = (
-                          "candidate version and core requirement are outside the dynamically discovered "
-                          "legacy derive compatibility line"
-                      )
-                  else:
-                      compatibility_reason = (
-                          f"new macro source uses kumo::__private, but core/registry requirements can select "
-                          f"an incompatible derive across published kumo@{published_core_version}"
-                      )
-              else:
-                  published_versions = stable_versions("kumo-derive")
-                  current_tuple = version_parts(published_derive_version)
-                  older = [record for record in reversed(published_versions) if record[0] < current_tuple]
-                  legacy_boundary = None
-                  for _, previous_version, _ in older:
-                      if not published_derive_uses_private_support(previous_version):
-                          legacy_boundary = previous_version
-                          break
-                  published_core_version, published_core_requirement = published_core_derive_requirement()
-                  root_accepts_legacy = (
-                      legacy_boundary is not None
-                      and requirement_matches(derive_requirement, legacy_boundary)
-                  )
-                  old_core_accepts_candidate = requirement_matches(
-                      published_core_requirement, derive_version
-                  )
-                  if root_accepts_legacy or old_core_accepts_candidate:
-                      compatibility_ok = False
-                      reasons = []
-                      if root_accepts_legacy:
-                          reasons.append(
-                              f"core requirement {derive_requirement} still admits legacy derive@{legacy_boundary}"
-                          )
-                      if old_core_accepts_candidate:
-                          reasons.append(
-                              f"published kumo@{published_core_version} requirement {published_core_requirement} "
-                              f"admits candidate derive@{derive_version}"
-                          )
-                      compatibility_reason = "; ".join(reasons)
-                  else:
-                      compatibility_reason = (
-                          f"legacy derive floor {legacy_boundary or published_derive_version} and published "
-                          f"kumo@{published_core_version} requirement {published_core_requirement} "
-                          "exclude the candidate compatibility conflict"
-                      )
+              candidate_line = stable_version(derive_version)
+              requirement_line = requirement_floor(derive_requirement)
+              compatibility_ok = (
+                  candidate_line >= MIN_COMPATIBLE_DERIVE
+                  and requirement_line >= MIN_COMPATIBLE_DERIVE
+                  and requirement_matches(derive_requirement, derive_version)
+              )
+              compatibility_reason = (
+                  "derive candidate and core requirement use the compatible 0.2.0-or-later line"
+                  if compatibility_ok else
+                  "macro expansion requires kumo::__private: derive candidate and core requirement must both "
+                  "exclude the incompatible 0.1.x line and admit the exact candidate"
+              )
 
           output = os.environ["GITHUB_OUTPUT"]
           with open(output, "a", encoding="utf-8") as stream:
@@ -470,16 +354,42 @@ jobs:
           CORE_VERSION: ${{ steps.candidate.outputs.version }}
           DERIVE_VERSION: ${{ steps.candidate.outputs.derive_version }}
           DERIVE_REQUIREMENT: ${{ steps.candidate.outputs.derive_requirement }}
+          SHOULD_PUBLISH: ${{ steps.candidate.outputs.should_publish }}
+          DERIVE_COMPATIBILITY_OK: ${{ steps.candidate.outputs.derive_compatibility_ok }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import tarfile
           import tempfile
           import tomllib
           from pathlib import Path, PurePosixPath
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
+              if not match:
+                  raise SystemExit(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  raise SystemExit(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_matches(requirement, version):
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
+              if candidate < floor:
+                  return False
+              if floor[0] > 0:
+                  return candidate[0] == floor[0]
+              if floor[1] > 0:
+                  return candidate[:2] == floor[:2]
+              return candidate[:3] == floor[:3]
 
           archive_path = Path("target/package") / f"kumo-{os.environ['CORE_VERSION']}.crate"
           if not archive_path.is_file():
@@ -508,14 +418,25 @@ jobs:
                   raise SystemExit("normalized core package manifest is missing")
               manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
               dependency = manifest.get("dependencies", {}).get("kumo-derive")
-              if not isinstance(dependency, dict) or "path" in dependency:
+              if not isinstance(dependency, dict) or "path" in dependency or dependency.get("workspace") is True:
                   raise SystemExit("normalized core package retains a local derive path or ambiguous dependency")
               if dependency.get("version") != os.environ["DERIVE_REQUIREMENT"]:
                   raise SystemExit("normalized core derive requirement differs from the reviewed source manifest")
+              if not requirement_matches(dependency["version"], os.environ["DERIVE_VERSION"]):
+                  raise SystemExit("normalized core derive requirement excludes the intended exact derive version")
+              if (os.environ["SHOULD_PUBLISH"] == "true"
+                      and os.environ["DERIVE_COMPATIBILITY_OK"] != "true"):
+                  raise SystemExit("normalized core requirement is outside the compatible derive line")
+              if os.environ["DERIVE_COMPATIBILITY_OK"] != "true":
+                  print("secret-free dry-run only: candidate is outside the compatible derive release line")
+              cargo_home = root / "isolated-cargo-home"
+              cargo_home.mkdir()
+              cargo_environment = os.environ.copy()
+              cargo_environment["CARGO_HOME"] = str(cargo_home)
               metadata = json.loads(subprocess.check_output([
                   "cargo", "metadata", "--manifest-path", str(manifest_path),
                   "--features", "derive", "--format-version", "1"
-              ], text=True))
+              ], text=True, cwd=manifest_path.parent, env=cargo_environment))
               packages = metadata.get("packages", [])
               roots = [pkg for pkg in packages if Path(pkg.get("manifest_path", "")).resolve() == manifest_path.resolve()]
               if len(roots) != 1 or roots[0].get("name") != "kumo" or roots[0].get("version") != os.environ["CORE_VERSION"]:
@@ -524,7 +445,7 @@ jobs:
               derive_deps = [dep for dep in core.get("dependencies", []) if dep.get("name") == "kumo-derive"]
               requirement = dependency["version"]
               metadata_requirement = derive_deps[0].get("req") if len(derive_deps) == 1 else None
-              expected_requirement = requirement if requirement.startswith(("^", "=")) else "^" + requirement
+              expected_requirement = requirement if requirement.startswith("^") else "^" + requirement
               if len(derive_deps) != 1 or metadata_requirement != expected_requirement:
                   raise SystemExit("normalized package metadata has ambiguous derive requirement")
               derive_packages = [pkg for pkg in packages if pkg.get("name") == "kumo-derive"]
@@ -617,8 +538,10 @@ jobs:
           CRATE: ${{ needs.preflight.outputs.crate }}
           VERSION: ${{ needs.preflight.outputs.version }}
           DERIVE_VERSION: ${{ needs.preflight.outputs.derive_version }}
+          DERIVE_REQUIREMENT: ${{ needs.preflight.outputs.derive_requirement }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -640,6 +563,42 @@ jobs:
 
           def fail(message):
               raise SystemExit(message)
+
+          MIN_COMPATIBLE_DERIVE = (0, 2, 0)
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
+              if not match:
+                  fail(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  fail(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_matches(requirement, version):
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
+              if candidate < floor:
+                  return False
+              if floor[0] > 0:
+                  return candidate[0] == floor[0]
+              if floor[1] > 0:
+                  return candidate[:2] == floor[:2]
+              return candidate[:3] == floor[:3]
+
+          def verify_main_ancestry(candidate_sha):
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{candidate_sha}...main"
+              ], text=True))
+              base_sha = (comparison.get("base_commit") or {}).get("sha")
+              main_sha = (comparison.get("head_commit") or {}).get("sha")
+              merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
+              if (base_sha != candidate_sha or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
+                      or merge_base_sha != candidate_sha or comparison.get("status") not in {"ahead", "identical"}):
+                  fail("candidate is not reachable from the actual main ref")
 
           def unique_object(pairs):
               result = {}
@@ -680,6 +639,7 @@ jobs:
           sha = os.environ["EXPECTED_SHA"]
           if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
               fail("post-approval checkout differs from the approved candidate SHA")
+          verify_main_ancestry(sha)
           if hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest() != os.environ["EXPECTED_LOCK_SHA256"]:
               fail("post-approval Cargo.lock digest differs from preflight")
           actual_toolchain = " | ".join([
@@ -693,6 +653,14 @@ jobs:
 
           root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           derive = tomllib.loads(Path("kumo-derive/Cargo.toml").read_text(encoding="utf-8"))
+          dependency = root.get("dependencies", {}).get("kumo-derive")
+          if not isinstance(dependency, dict) or dependency.get("version") != os.environ["DERIVE_REQUIREMENT"]:
+              fail("post-approval core derive requirement differs from preflight")
+          if "::kumo::__private" in Path("kumo-derive/src/lib.rs").read_text(encoding="utf-8"):
+              if (stable_version(derive["package"]["version"]) < MIN_COMPATIBLE_DERIVE
+                      or requirement_floor(dependency["version"]) < MIN_COMPATIBLE_DERIVE
+                      or not requirement_matches(dependency["version"], derive["package"]["version"])):
+                  fail("post-approval macro compatibility floor or core requirement is no longer satisfied")
           candidate_name = "kumo" if os.environ["CRATE"] == "kumo" else "kumo-derive"
           candidate_version = root["package"]["version"] if candidate_name == "kumo" else derive["package"]["version"]
           if candidate_version != os.environ["VERSION"] or derive["package"]["version"] != os.environ["DERIVE_VERSION"]:
@@ -723,10 +691,21 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ needs.preflight.outputs.candidate_sha }}
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, subprocess
+          import json, os, re, subprocess
+          comparison = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{os.environ['CANDIDATE_SHA']}...main"
+          ], text=True))
+          base_sha = (comparison.get("base_commit") or {}).get("sha")
+          main_sha = (comparison.get("head_commit") or {}).get("sha")
+          merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
+          if (base_sha != os.environ["CANDIDATE_SHA"] or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
+                  or merge_base_sha != os.environ["CANDIDATE_SHA"]
+                  or comparison.get("status") not in {"ahead", "identical"}):
+              raise SystemExit("published candidate is no longer reachable from the actual main ref")
           tag_ref = "refs/tags/" + os.environ["TAG"]
           lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
           direct = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref]
@@ -932,10 +911,21 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ needs.preflight.outputs.candidate_sha }}
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, subprocess
+          import json, os, re, subprocess
+          comparison = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{os.environ['CANDIDATE_SHA']}...main"
+          ], text=True))
+          base_sha = (comparison.get("base_commit") or {}).get("sha")
+          main_sha = (comparison.get("head_commit") or {}).get("sha")
+          merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
+          if (base_sha != os.environ["CANDIDATE_SHA"] or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
+                  or merge_base_sha != os.environ["CANDIDATE_SHA"]
+                  or comparison.get("status") not in {"ahead", "identical"}):
+              raise SystemExit("published candidate is no longer reachable from the actual main ref")
           tag_ref = "refs/tags/" + os.environ["TAG"]
           lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
           direct = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref]
