@@ -30,13 +30,26 @@ Items where the predicate returns `false` are dropped silently.
 
 ## RequireFields
 
-Drop items that are missing required fields (null or missing key):
+Drop items that are missing required top-level fields (missing key or JSON `null`):
 
 ```rust
 .pipeline(RequireFields::new(&["title", "url", "price"]))
 ```
 
-Useful for catching partial extractions before they pollute the store.
+Useful for catching partial extractions (such as `Option<T>::None` fields that serialize to `null`) before they pollute the store.
+
+- **Missing or `null` rejected:** An item is dropped when any required top-level field is absent or explicitly `null` (`serde_json::Value::Null`).
+- **Non-null values preserved:** `0`, `0.0`, `false`, empty strings (`""`), empty arrays (`[]`), and empty objects (`{}`) are treated as present and pass through.
+- **Top-level lookup & empty list:** Field names are checked on the top-level JSON object via `item.get(field)` (no recursive/dotted path traversal). `RequireFields::new(&[])` is neutral and passes all items through.
+- **Diagnostics:** Dropped items emit a debug `item.drop` log (`target = "kumo::item"`) with `missing_field` set to the first missing or `null` field and `reason = "missing_field"`, without logging the item payload.
+
+### Published `0.5.0` vs. Unreleased `main` (`v0.6.0` Migration)
+
+| Behavior | Published `kumo 0.5.0` | Unreleased `main` (Candidate `v0.6.0`) | Migration Note |
+|---|---|---|---|
+| Missing top-level key (`{}`) | **Dropped** | **Dropped** | Unchanged. |
+| Explicit JSON `null` (`{"price": null}`) | **Passed through** (`item.get(field).is_none()` only checked key absence) | **Dropped** (`item.get(field).is_none_or(Value::is_null)`) | Typed items with `Option<T>::None` fields (without `#[serde(skip_serializing_if = "Option::is_none")]`) or raw JSON items with `null` values in required fields are now dropped as documented. Omit optional fields from `RequireFields::new(...)` if `None`/`null` should be allowed. |
+| Present non-null falsy/empty values (`0`, `false`, `""`, `[]`, `{}`) | **Passed through** | **Passed through** | Unchanged; use `FilterPipeline` when you also want to reject empty strings or non-positive numbers. |
 
 ## Custom Pipeline
 

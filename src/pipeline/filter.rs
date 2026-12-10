@@ -7,7 +7,17 @@ use crate::{
 
 use super::Pipeline;
 
-/// Drops items that are missing any of the required fields.
+/// Drops items when any required top-level field is missing or JSON `null`.
+///
+/// All non-null JSON values—including `0`, `false`, `""`, `[]`, and `{}`—are
+/// preserved. Field names are checked as top-level object keys via
+/// [`serde_json::Value::get`]; dotted names are matched literally rather than
+/// traversed as nested paths. Passing an empty slice (`RequireFields::new(&[])`)
+/// is a no-op and passes all items through.
+///
+/// When an item is dropped, emits a `tracing::debug!` `item.drop` event on
+/// target `kumo::item` with `missing_field` set to the first missing or `null`
+/// field and `reason = "missing_field"`, without logging the item payload.
 ///
 /// # Example
 /// ```rust,ignore
@@ -32,7 +42,7 @@ impl Pipeline for RequireFields {
         item: serde_json::Value,
     ) -> Result<Option<serde_json::Value>, KumoError> {
         for field in &self.fields {
-            if item.get(field).is_none() {
+            if item.get(field).is_none_or(serde_json::Value::is_null) {
                 tracing::debug!(
                     target: target::ITEM,
                     event = event::ITEM_DROP,
