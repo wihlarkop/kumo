@@ -1,14 +1,13 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use rand::Rng;
-use tokio::sync::Mutex;
 
 use crate::{
-    frontier::{DeadLetterReason, Frontier, FrontierLeaseId},
+    frontier::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId},
     request::{CrawlRequest, FrontierRequest},
 };
 
@@ -21,41 +20,92 @@ struct DomainState {
     robots_delay: Option<Duration>,
 }
 
-pub struct CrawlScheduler {
-    frontier: Arc<dyn Frontier>,
+struct DomainAdmissions {
     policy: PolitenessPolicy,
-    fingerprint_policy: FingerprintPolicy,
     domains: Mutex<HashMap<String, DomainState>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ScheduledRequest {
-    pub(crate) queued: FrontierRequest,
-    pub(crate) lease_id: Option<FrontierLeaseId>,
+pub struct CrawlScheduler {
+    frontier: Arc<dyn Frontier>,
+    fingerprint_policy: FingerprintPolicy,
+    admissions: Arc<DomainAdmissions>,
+}
+
+/// Owns one hostname reservation. Explicit finish applies the usual cooldown.
+/// Dropping an abandoned reservation only returns in-flight capacity.
+pub(crate) struct AdmissionTicket {
+    reservation: Option<(Arc<DomainAdmissions>, String)>,
+}
+
+impl AdmissionTicket {
+    pub(crate) fn finish(mut self) {
+        if let Some((admissions, domain)) = self.reservation.take() {
+            admissions.finish(&domain);
+        }
+    }
+}
+
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        if let Some((admissions, domain)) = &self.reservation {
+            let mut domains = admissions.domains.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = domains.get_mut(domain) {
+                state.in_flight = state.in_flight.saturating_sub(1);
+            }
+        }
+    }
+}
+
+pub(crate) enum ScheduledRequest {
+    // Keep the backend's actual optional expiry alongside its lease ID and request.
+    Leased(FrontierLease),
+    Unleased(FrontierRequest),
 }
 
 impl ScheduledRequest {
-    pub(crate) fn new(queued: FrontierRequest, lease_id: Option<FrontierLeaseId>) -> Self {
-        Self { queued, lease_id }
+    pub(crate) fn queued(&self) -> &FrontierRequest {
+        match self {
+            Self::Leased(lease) => lease.request(),
+            Self::Unleased(queued) => queued,
+        }
     }
 
-    pub(crate) fn lease_id(&self) -> Option<&FrontierLeaseId> {
-        self.lease_id.as_ref()
+    fn lease_id(&self) -> Option<&FrontierLeaseId> {
+        match self {
+            Self::Leased(lease) => Some(lease.id()),
+            Self::Unleased(_) => None,
+        }
     }
 
     fn into_request(self) -> FrontierRequest {
-        self.queued
+        match self {
+            Self::Leased(lease) => lease.into_request(),
+            Self::Unleased(queued) => queued,
+        }
+    }
+}
+
+pub(crate) struct AdmittedRequest {
+    pub(crate) scheduled: ScheduledRequest,
+    pub(crate) admission: AdmissionTicket,
+}
+
+impl AdmittedRequest {
+    fn into_legacy_request(mut self) -> FrontierRequest {
+        // Public polling hands the reservation to the caller's matching finish call.
+        self.admission.reservation = None;
+        self.scheduled.into_request()
     }
 }
 
 pub(crate) enum SchedulerPoll {
-    Ready(Box<ScheduledRequest>),
+    Ready(Box<AdmittedRequest>),
     Pending(Duration),
     Empty,
 }
 
 enum CandidateState {
-    Ready,
+    Ready(AdmissionTicket),
     Pending(Duration),
 }
 
@@ -98,9 +148,11 @@ impl CrawlScheduler {
     pub fn from_arc(frontier: Arc<dyn Frontier>, policy: PolitenessPolicy) -> Self {
         Self {
             frontier,
-            policy,
             fingerprint_policy: FingerprintPolicy::default(),
-            domains: Mutex::new(HashMap::new()),
+            admissions: Arc::new(DomainAdmissions {
+                policy,
+                domains: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
@@ -140,7 +192,7 @@ impl CrawlScheduler {
 
     pub async fn try_next_ready(&self) -> Option<FrontierRequest> {
         match self.poll_next().await {
-            Ok(SchedulerPoll::Ready(scheduled)) => Some(scheduled.into_request()),
+            Ok(SchedulerPoll::Ready(admitted)) => Some(admitted.into_legacy_request()),
             Ok(SchedulerPoll::Pending(_) | SchedulerPoll::Empty) => None,
             Err(err) => {
                 tracing::error!(
@@ -162,7 +214,7 @@ impl CrawlScheduler {
     pub async fn next_ready(&self) -> Option<FrontierRequest> {
         loop {
             match self.poll_next().await {
-                Ok(SchedulerPoll::Ready(scheduled)) => return Some(scheduled.into_request()),
+                Ok(SchedulerPoll::Ready(admitted)) => return Some(admitted.into_legacy_request()),
                 Ok(SchedulerPoll::Pending(wait)) => tokio::time::sleep(wait).await,
                 Ok(SchedulerPoll::Empty) => return None,
                 Err(err) => {
@@ -180,22 +232,8 @@ impl CrawlScheduler {
     }
 
     pub async fn finish(&self, queued: &FrontierRequest) {
-        let Some(domain) = queued.request().domain_key() else {
-            return;
-        };
-
-        let mut domains = self.domains.lock().await;
-        let state = domain_state_mut(&mut domains, domain);
-        state.in_flight = state.in_flight.saturating_sub(1);
-        let policy_delay = self.policy.policy_for(domain).delay();
-        let robots_delay = if self.policy.respects_robots_crawl_delay() {
-            state.robots_delay
-        } else {
-            None
-        };
-        if let Some(delay) = [policy_delay, robots_delay].into_iter().flatten().max() {
-            let delay = delay_with_jitter(delay, self.policy.jitter_range());
-            state.next_available_at = Some(Instant::now() + delay);
+        if let Some(domain) = queued.request().domain_key() {
+            self.admissions.finish(domain);
         }
     }
 
@@ -245,7 +283,11 @@ impl CrawlScheduler {
             return;
         };
 
-        let mut domains = self.domains.lock().await;
+        let mut domains = self
+            .admissions
+            .domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = domain_state_mut(&mut domains, domain);
         state.robots_delay = Some(delay);
     }
@@ -283,15 +325,18 @@ impl CrawlScheduler {
                 }
             };
 
-            match self.classify_candidate(&scheduled.queued).await {
-                CandidateState::Ready => {
+            match self.classify_candidate(scheduled.queued()) {
+                CandidateState::Ready(admission) => {
                     if let Err(primary_err) = self.requeue_deferred_healthy(deferred).await {
-                        self.rollback_domain_in_flight(&scheduled.queued).await;
+                        drop(admission);
                         self.cleanup_candidate_once(scheduled, "ready_after_deferred_error")
                             .await;
                         return Err(primary_err);
                     }
-                    return Ok(SchedulerPoll::Ready(Box::new(scheduled)));
+                    return Ok(SchedulerPoll::Ready(Box::new(AdmittedRequest {
+                        scheduled,
+                        admission,
+                    })));
                 }
                 CandidateState::Pending(wait) => {
                     shortest_wait = Some(shortest_wait.map_or(wait, |current| current.min(wait)));
@@ -321,8 +366,7 @@ impl CrawlScheduler {
                 self.frontier.check_health().await?;
                 return Ok(None);
             };
-            let lease_id = lease.id().clone();
-            let scheduled = ScheduledRequest::new(lease.into_request(), Some(lease_id));
+            let scheduled = ScheduledRequest::Leased(lease);
             if let Err(primary_err) = self.frontier.check_health().await {
                 self.cleanup_candidate_once(scheduled, "late_health_leased")
                     .await;
@@ -336,24 +380,13 @@ impl CrawlScheduler {
             };
             if let Err(primary_err) = self.frontier.check_health().await {
                 self.cleanup_candidate_once(
-                    ScheduledRequest::new(queued, None),
+                    ScheduledRequest::Unleased(queued),
                     "late_health_non_leased",
                 )
                 .await;
                 return Err(primary_err);
             }
-            Ok(Some(ScheduledRequest::new(queued, None)))
-        }
-    }
-
-    async fn rollback_domain_in_flight(&self, queued: &FrontierRequest) {
-        let Some(domain) = queued.request().domain_key() else {
-            return;
-        };
-
-        let mut domains = self.domains.lock().await;
-        if let Some(state) = domains.get_mut(domain) {
-            state.in_flight = state.in_flight.saturating_sub(1);
+            Ok(Some(ScheduledRequest::Unleased(queued)))
         }
     }
 
@@ -369,7 +402,9 @@ impl CrawlScheduler {
                 Err(err) => CandidateCleanup::ReleaseFailed(err),
             }
         } else {
-            self.frontier.push_request_force(scheduled.queued).await;
+            self.frontier
+                .push_request_force(scheduled.into_request())
+                .await;
             match self.frontier.check_health().await {
                 Ok(()) => CandidateCleanup::NonLeasedRequeuedClean,
                 Err(err) => CandidateCleanup::NonLeasedHealthStillLatched(err),
@@ -455,7 +490,7 @@ impl CrawlScheduler {
         self.frontier.check_health().await
     }
 
-    async fn classify_candidate(&self, queued: &FrontierRequest) -> CandidateState {
+    fn classify_candidate(&self, queued: &FrontierRequest) -> CandidateState {
         if let Some(scheduled_at) = queued.scheduled_at()
             && let Ok(wait) = scheduled_at.duration_since(std::time::SystemTime::now())
         {
@@ -463,27 +498,9 @@ impl CrawlScheduler {
         }
 
         let Some(domain) = queued.request().domain_key() else {
-            return CandidateState::Ready;
+            return CandidateState::Ready(AdmissionTicket { reservation: None });
         };
-
-        let mut domains = self.domains.lock().await;
-        let state = domain_state_mut(&mut domains, domain);
-        let domain_policy = self.policy.policy_for(domain);
-
-        if state.in_flight >= domain_policy.concurrency() {
-            CandidateState::Pending(Duration::from_millis(10))
-        } else if let Some(next) = state.next_available_at {
-            match next.checked_duration_since(Instant::now()) {
-                Some(wait) => CandidateState::Pending(wait),
-                None => {
-                    state.in_flight += 1;
-                    CandidateState::Ready
-                }
-            }
-        } else {
-            state.in_flight += 1;
-            CandidateState::Ready
-        }
+        self.admissions.try_admit(domain)
     }
 
     fn apply_fingerprint(&self, request: CrawlRequest) -> CrawlRequest {
@@ -496,6 +513,43 @@ impl CrawlScheduler {
             .and_then(|url| self.fingerprint_policy.fingerprint_parsed(url).ok())
             .unwrap_or_else(|| request.url().to_string());
         request.with_dedup_key(key)
+    }
+}
+
+impl DomainAdmissions {
+    fn try_admit(self: &Arc<Self>, domain: &str) -> CandidateState {
+        let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+        let state = domain_state_mut(&mut domains, domain);
+        if state.in_flight >= self.policy.policy_for(domain).concurrency() {
+            return CandidateState::Pending(Duration::from_millis(10));
+        }
+        if let Some(wait) = state
+            .next_available_at
+            .and_then(|next| next.checked_duration_since(Instant::now()))
+        {
+            return CandidateState::Pending(wait);
+        }
+
+        state.in_flight += 1;
+        CandidateState::Ready(AdmissionTicket {
+            reservation: Some((Arc::clone(self), domain.to_owned())),
+        })
+    }
+
+    fn finish(&self, domain: &str) {
+        let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+        let state = domain_state_mut(&mut domains, domain);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        let policy_delay = self.policy.policy_for(domain).delay();
+        let robots_delay = if self.policy.respects_robots_crawl_delay() {
+            state.robots_delay
+        } else {
+            None
+        };
+        if let Some(delay) = [policy_delay, robots_delay].into_iter().flatten().max() {
+            let delay = delay_with_jitter(delay, self.policy.jitter_range());
+            state.next_available_at = Some(Instant::now() + delay);
+        }
     }
 }
 

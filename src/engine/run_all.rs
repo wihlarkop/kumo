@@ -10,7 +10,7 @@ use crate::{
     middleware::Middleware,
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
-    scheduler::{CrawlScheduler, ScheduledRequest, SchedulerPoll},
+    scheduler::{AdmittedRequest, CrawlScheduler, SchedulerPoll},
     stats::CrawlStats,
     store::ItemStore,
 };
@@ -192,12 +192,7 @@ impl CrawlEngine {
             }
         }
 
-        type MultiTaskResult = (
-            usize,
-            ScheduledRequest,
-            Result<RequestTaskOutput, KumoError>,
-        );
-        let mut join_set: JoinSet<MultiTaskResult> = JoinSet::new();
+        let mut join_set: JoinSet<Result<RequestTaskOutput, KumoError>> = JoinSet::new();
         let mut task_context = HashMap::new();
 
         let shutdown = async {
@@ -236,9 +231,8 @@ impl CrawlEngine {
                         }
                         let (spider, scheduler) = &spider_entries[idx];
                         match scheduler.poll_ready().await? {
-                            SchedulerPoll::Ready(queued) => {
-                                let scheduled = *queued;
-                                let queued = scheduled.queued.clone();
+                            SchedulerPoll::Ready(admitted) => {
+                                let queued = admitted.scheduled.queued().clone();
                                 if let Some(ref cache) = robots_cache
                                     && !cache.is_request_allowed(&client, queued.request()).await
                                 {
@@ -271,8 +265,8 @@ impl CrawlEngine {
                                         Some(idx),
                                         queued.request.stats_domain(),
                                     );
-                                    scheduler.finish(&queued).await;
-                                    scheduler.ack(&scheduled).await?;
+                                    admitted.admission.finish();
+                                    scheduler.ack(&admitted.scheduled).await?;
                                     continue;
                                 }
                                 if let Some(ref cache) = robots_cache
@@ -293,16 +287,10 @@ impl CrawlEngine {
                                     observer: observer.clone(),
                                     stream_cancelled: None,
                                 };
-                                let task_scheduled = scheduled.clone();
                                 let task_id = join_set
-                                    .spawn(async move {
-                                        let result =
-                                            process_request_once(&task_scheduled.queued, &ctx)
-                                                .await;
-                                        (idx, task_scheduled, result)
-                                    })
+                                    .spawn(async move { process_request_once(&queued, &ctx).await })
                                     .id();
-                                task_context.insert(task_id, (idx, scheduled));
+                                task_context.insert(task_id, (idx, *admitted));
                                 fill_cursor = idx + 1;
                                 any_popped = true;
                                 break;
@@ -372,11 +360,13 @@ impl CrawlEngine {
                 }
                 result = join_set.join_next_with_id() => {
                     match result {
-                        Some(Ok((task_id, (spider_idx, scheduled, Ok(output))))) => {
-                            task_context.remove(&task_id);
-                            let queued = scheduled.queued.clone();
+                        Some(Ok((task_id, Ok(output)))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id)
+                                .expect("joined request tracked before polling");
+                            let queued = scheduled.queued();
                             let (_, scheduler) = &spider_entries[spider_idx];
-                            scheduler.finish(&queued).await;
+                            admission.finish();
                             let stats = &mut stats_vec[spider_idx];
                             stats.record_completed(queued.request.stats_domain());
                             stats.pages_crawled += 1;
@@ -478,11 +468,13 @@ impl CrawlEngine {
                             }
                             scheduler.ack(&scheduled).await?;
                         }
-                        Some(Ok((task_id, (spider_idx, scheduled, Err(e))))) => {
-                            task_context.remove(&task_id);
-                            let queued = scheduled.queued.clone();
+                        Some(Ok((task_id, Err(e)))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id)
+                                .expect("joined request tracked before polling");
+                            let queued = scheduled.queued();
                             let (_, scheduler) = &spider_entries[spider_idx];
-                            scheduler.finish(&queued).await;
+                            admission.finish();
                             let url = queued.request.url();
                             if e.kind() == crate::error::KumoErrorKind::Hook {
                                 scheduler.release(&scheduled).await?;
@@ -714,29 +706,32 @@ impl CrawlEngine {
                             }
                         }
                         Some(Err(join_err)) => {
-                            if let Some((spider_idx, queued)) = task_context.remove(&join_err.id()) {
+                            if let Some((spider_idx, AdmittedRequest { scheduled, admission })) =
+                                task_context.remove(&join_err.id())
+                            {
                                 let (_, scheduler) = &spider_entries[spider_idx];
-                                scheduler.finish(&queued.queued).await;
+                                admission.finish();
                                 scheduler
-                                    .dead_letter(&queued, crate::frontier::DeadLetterReason::Failed)
+                                    .dead_letter(&scheduled, crate::frontier::DeadLetterReason::Failed)
                                     .await?;
+                                let queued = scheduled.queued();
                                 let (spider, _) = &spider_entries[spider_idx];
                                 stats_vec[spider_idx]
-                                    .record_error(queued.queued.request.stats_domain());
+                                    .record_error(queued.request.stats_domain());
                                 #[cfg(feature = "otel")]
                                 crate::otel::record_request_failed(
                                     spider.name(),
                                     Some(spider_idx),
-                                    queued.queued.request.stats_domain(),
+                                    queued.request.stats_domain(),
                                     "task_panic",
                                 );
                                 observer
                                     .notify_with(|| crate::events::CrawlEvent::TaskPanicked {
                                         spider: spider.name().to_string(),
                                         spider_index: Some(spider_idx),
-                                        domain: Some(queued.queued.request.stats_domain().to_string()),
-                                        url: Some(queued.queued.request.url().to_string()),
-                                        depth: Some(queued.queued.depth),
+                                        domain: Some(queued.request.stats_domain().to_string()),
+                                        url: Some(queued.request.url().to_string()),
+                                        depth: Some(queued.depth),
                                     })
                                     .await?;
                                 budgets.mark_if_reached(&mut stats_vec[spider_idx], start);

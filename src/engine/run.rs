@@ -10,7 +10,9 @@ use crate::{
     middleware::Middleware,
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
-    scheduler::{CrawlScheduler, SchedulerPoll},
+    scheduler::{
+        AdmissionTicket, AdmittedRequest, CrawlScheduler, ScheduledRequest, SchedulerPoll,
+    },
     spider::Spider,
     stats::CrawlStats,
     store::ItemStore,
@@ -26,7 +28,6 @@ use super::{
     },
     task::{RequestTaskOutput, TaskContext, is_cancelled, process_request_once, skip_reason},
 };
-use crate::scheduler::ScheduledRequest;
 
 async fn update_live_stats(
     enabled: bool,
@@ -149,31 +150,31 @@ enum LeaseState {
 
 struct TrackedRequest {
     scheduled: ScheduledRequest,
-    domain_in_flight: bool,
+    admission: Option<AdmissionTicket>,
     lease_state: LeaseState,
 }
 
 impl TrackedRequest {
-    fn new(scheduled: ScheduledRequest) -> Self {
+    fn new(
+        AdmittedRequest {
+            scheduled,
+            admission,
+        }: AdmittedRequest,
+    ) -> Self {
         Self {
             scheduled,
-            domain_in_flight: true,
+            admission: Some(admission),
             lease_state: LeaseState::ConfirmedUnsettled,
         }
     }
 
-    fn scheduled(&self) -> &ScheduledRequest {
-        &self.scheduled
-    }
-
     fn queued(&self) -> &FrontierRequest {
-        &self.scheduled.queued
+        self.scheduled.queued()
     }
 
-    async fn finish_domain_if_active(&mut self, scheduler: &CrawlScheduler) {
-        if self.domain_in_flight {
-            scheduler.finish(&self.scheduled.queued).await;
-            self.domain_in_flight = false;
+    fn finish_admission(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            admission.finish();
         }
     }
 
@@ -210,10 +211,8 @@ impl TrackedRequest {
     }
 }
 
-type TaskResult = (ScheduledRequest, Result<RequestTaskOutput, KumoError>);
-
 struct CrawlLoopState {
-    join_set: JoinSet<TaskResult>,
+    join_set: JoinSet<Result<RequestTaskOutput, KumoError>>,
     task_context: HashMap<tokio::task::Id, TrackedRequest>,
     current_request: Option<TrackedRequest>,
 }
@@ -673,18 +672,18 @@ async fn teardown_crawl_loop_on_error(
 
     while let Some(joined) = state.join_set.join_next_with_id().await {
         match joined {
-            Ok((task_id, (scheduled, _result))) => {
+            Ok((task_id, _result)) => {
                 let mut tracked = state
                     .task_context
                     .remove(&task_id)
-                    .unwrap_or_else(|| TrackedRequest::new(scheduled));
-                tracked.finish_domain_if_active(scheduler).await;
+                    .expect("joined request tracked before polling");
+                tracked.finish_admission();
                 to_release.push(tracked);
             }
             Err(join_err) => {
                 let is_panic = join_err.is_panic();
                 if let Some(mut tracked) = state.task_context.remove(&join_err.id()) {
-                    tracked.finish_domain_if_active(scheduler).await;
+                    tracked.finish_admission();
                     if is_panic {
                         error!(
                             target: target::CRAWL,
@@ -712,13 +711,13 @@ async fn teardown_crawl_loop_on_error(
 
     // Defensive drain for any context entry not observed by join_set.
     for (_, mut tracked) in state.task_context.drain() {
-        tracked.finish_domain_if_active(scheduler).await;
+        tracked.finish_admission();
         to_release.push(tracked);
     }
 
     // Account for any pre-dispatch or current joined request.
     if let Some(mut tracked) = state.current_request.take() {
-        tracked.finish_domain_if_active(scheduler).await;
+        tracked.finish_admission();
         match tracked.lease_state {
             LeaseState::ConfirmedUnsettled => to_release.push(tracked),
             LeaseState::ConfirmedSettled => {}
@@ -838,9 +837,9 @@ async fn run_crawl_loop_body(
             // Fill up to the concurrency limit.
             while state.join_set.len() < concurrency {
                 match scheduler.poll_ready().await? {
-                    SchedulerPoll::Ready(queued) => {
+                    SchedulerPoll::Ready(admitted) => {
                         debug_assert!(state.current_request.is_none());
-                        let tracked = TrackedRequest::new(*queued);
+                        let tracked = TrackedRequest::new(*admitted);
                         let queued = tracked.queued().clone();
                         state.current_request = Some(tracked);
                         // Check robots.txt before dispatching.
@@ -876,7 +875,7 @@ async fn run_crawl_loop_body(
                             );
                             update_live_stats(live_stats_enabled, live_stats, stats, start).await;
                             if let Some(current) = state.current_request.as_mut() {
-                                current.finish_domain_if_active(scheduler).await;
+                                current.finish_admission();
                                 current.ack(scheduler).await?;
                             }
                             state.current_request = None;
@@ -906,14 +905,9 @@ async fn run_crawl_loop_body(
                             .current_request
                             .take()
                             .expect("pre-dispatch request tracked before spawn");
-                        let task_scheduled = tracked.scheduled().clone();
                         let task_id = state
                             .join_set
-                            .spawn(async move {
-                                let result =
-                                    process_request_once(&task_scheduled.queued, &ctx).await;
-                                (task_scheduled, result)
-                            })
+                            .spawn(async move { process_request_once(&queued, &ctx).await })
                             .id();
                         state.task_context.insert(task_id, tracked);
                     }
@@ -970,13 +964,13 @@ async fn run_crawl_loop_body(
             }
             result = state.join_set.join_next_with_id() => {
                 match result {
-                    Some(Ok((task_id, (scheduled, Ok(output))))) => {
+                    Some(Ok((task_id, Ok(output)))) => {
                         let mut tracked = state
                             .task_context
                             .remove(&task_id)
-                            .unwrap_or_else(|| TrackedRequest::new(scheduled));
+                            .expect("joined request tracked before polling");
                         let queued = tracked.queued().clone();
-                        tracked.finish_domain_if_active(scheduler).await;
+                        tracked.finish_admission();
                         debug_assert!(state.current_request.is_none());
                         state.current_request = Some(tracked);
                         stats.record_completed(queued.request.stats_domain());
@@ -1096,13 +1090,13 @@ async fn run_crawl_loop_body(
                         }
                         state.current_request = None;
                     }
-                    Some(Ok((task_id, (scheduled, Err(e))))) => {
+                    Some(Ok((task_id, Err(e)))) => {
                         let mut tracked = state
                             .task_context
                             .remove(&task_id)
-                            .unwrap_or_else(|| TrackedRequest::new(scheduled));
+                            .expect("joined request tracked before polling");
                         let queued = tracked.queued().clone();
-                        tracked.finish_domain_if_active(scheduler).await;
+                        tracked.finish_admission();
                         debug_assert!(state.current_request.is_none());
                         state.current_request = Some(tracked);
                         let url = queued.request.url();
@@ -1348,7 +1342,7 @@ async fn run_crawl_loop_body(
                     Some(Err(join_err)) => {
                         if let Some(mut tracked) = state.task_context.remove(&join_err.id()) {
                             let queued = tracked.queued().clone();
-                            tracked.finish_domain_if_active(scheduler).await;
+                            tracked.finish_admission();
                             debug_assert!(state.current_request.is_none());
                             state.current_request = Some(tracked);
                             if let Some(current) = state.current_request.as_mut() {
