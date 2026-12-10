@@ -59,6 +59,13 @@ enum CandidateState {
     Pending(Duration),
 }
 
+enum CandidateCleanup {
+    Released,
+    NonLeasedRequeuedClean,
+    NonLeasedHealthStillLatched(crate::error::KumoError),
+    ReleaseFailed(crate::error::KumoError),
+}
+
 fn delay_with_jitter(base: Duration, jitter: Option<Duration>) -> Duration {
     let Some(jitter) = jitter else {
         return base;
@@ -263,13 +270,13 @@ impl CrawlScheduler {
                 Ok(Some(scheduled)) => scheduled,
                 Ok(None) => break,
                 Err(primary_err) => {
-                    if let Err(cleanup_err) = self.requeue_deferred(deferred).await {
+                    if let Err(cleanup_err) = self.requeue_deferred_items(deferred).await {
                         tracing::warn!(
                             target: crate::logging::target::CRAWL,
                             event = "scheduler.requeue_deferred_failed",
                             error = %cleanup_err,
                             error_kind = cleanup_err.kind().as_str(),
-                            "failed to return deferred candidates after frontier candidate error"
+                            "deferred candidate cleanup reported an error or retained latch after frontier candidate failure"
                         );
                     }
                     return Err(primary_err);
@@ -278,17 +285,10 @@ impl CrawlScheduler {
 
             match self.classify_candidate(&scheduled.queued).await {
                 CandidateState::Ready => {
-                    if let Err(primary_err) = self.requeue_deferred(deferred).await {
+                    if let Err(primary_err) = self.requeue_deferred_healthy(deferred).await {
                         self.rollback_domain_in_flight(&scheduled.queued).await;
-                        if let Err(cleanup_err) = self.requeue_candidate(scheduled).await {
-                            tracing::warn!(
-                                target: crate::logging::target::CRAWL,
-                                event = "scheduler.ready_candidate_cleanup_failed",
-                                error = %cleanup_err,
-                                error_kind = cleanup_err.kind().as_str(),
-                                "failed to return ready candidate after deferred requeue error"
-                            );
-                        }
+                        self.cleanup_candidate_once(scheduled, "ready_after_deferred_error")
+                            .await;
                         return Err(primary_err);
                     }
                     return Ok(SchedulerPoll::Ready(Box::new(scheduled)));
@@ -300,7 +300,7 @@ impl CrawlScheduler {
             }
         }
 
-        self.requeue_deferred(deferred).await?;
+        self.requeue_deferred_healthy(deferred).await?;
 
         if let Some(wait) = shortest_wait {
             Ok(SchedulerPoll::Pending(wait))
@@ -318,21 +318,15 @@ impl CrawlScheduler {
                 .try_lease_request(Duration::from_secs(300))
                 .await?
             else {
+                self.frontier.check_health().await?;
                 return Ok(None);
             };
             let lease_id = lease.id().clone();
             let scheduled = ScheduledRequest::new(lease.into_request(), Some(lease_id));
-            if let Err(err) = self.frontier.check_health().await {
-                if let Err(cleanup_err) = self.release(&scheduled).await {
-                    tracing::warn!(
-                        target: crate::logging::target::CRAWL,
-                        event = "scheduler.late_health_release_failed",
-                        error = %cleanup_err,
-                        error_kind = cleanup_err.kind().as_str(),
-                        "failed to release leased candidate after health failure"
-                    );
-                }
-                return Err(err);
+            if let Err(primary_err) = self.frontier.check_health().await {
+                self.cleanup_candidate_once(scheduled, "late_health_leased")
+                    .await;
+                return Err(primary_err);
             }
             Ok(Some(scheduled))
         } else {
@@ -340,9 +334,13 @@ impl CrawlScheduler {
                 self.frontier.check_health().await?;
                 return Ok(None);
             };
-            if let Err(err) = self.frontier.check_health().await {
-                self.frontier.push_request_force(queued).await;
-                return Err(err);
+            if let Err(primary_err) = self.frontier.check_health().await {
+                self.cleanup_candidate_once(
+                    ScheduledRequest::new(queued, None),
+                    "late_health_non_leased",
+                )
+                .await;
+                return Err(primary_err);
             }
             Ok(Some(ScheduledRequest::new(queued, None)))
         }
@@ -359,36 +357,86 @@ impl CrawlScheduler {
         }
     }
 
-    async fn requeue_candidate(
-        &self,
-        scheduled: ScheduledRequest,
-    ) -> Result<(), crate::error::KumoError> {
+    async fn return_candidate_once(&self, scheduled: ScheduledRequest) -> CandidateCleanup {
         if scheduled.lease_id().is_some() {
-            self.release(&scheduled).await
+            match self.release(&scheduled).await {
+                Ok(()) => {
+                    // Inspect health after a confirmed release without implying
+                    // the release itself failed or replaying it.
+                    let _ = self.frontier.check_health().await;
+                    CandidateCleanup::Released
+                }
+                Err(err) => CandidateCleanup::ReleaseFailed(err),
+            }
         } else {
             self.frontier.push_request_force(scheduled.queued).await;
-            self.frontier.check_health().await
+            match self.frontier.check_health().await {
+                Ok(()) => CandidateCleanup::NonLeasedRequeuedClean,
+                Err(err) => CandidateCleanup::NonLeasedHealthStillLatched(err),
+            }
         }
     }
 
-    async fn requeue_deferred(
+    async fn cleanup_candidate_once(&self, scheduled: ScheduledRequest, phase: &'static str) {
+        match self.return_candidate_once(scheduled).await {
+            CandidateCleanup::Released | CandidateCleanup::NonLeasedRequeuedClean => {}
+            CandidateCleanup::ReleaseFailed(cleanup_err) => {
+                tracing::warn!(
+                    target: crate::logging::target::CRAWL,
+                    event = "scheduler.candidate_release_failed",
+                    phase,
+                    error = %cleanup_err,
+                    error_kind = cleanup_err.kind().as_str(),
+                    "failed to release leased candidate during error cleanup"
+                );
+            }
+            CandidateCleanup::NonLeasedHealthStillLatched(latch_err) => {
+                tracing::warn!(
+                    target: crate::logging::target::CRAWL,
+                    event = "scheduler.candidate_requeue_unverified",
+                    phase,
+                    error = %latch_err,
+                    error_kind = latch_err.kind().as_str(),
+                    "attempted single non-leased requeue during error cleanup; frontier health remains latched (cleanup outcome unverified against retained latch)"
+                );
+            }
+        }
+    }
+
+    async fn requeue_deferred_items(
         &self,
         deferred: Vec<ScheduledRequest>,
     ) -> Result<(), crate::error::KumoError> {
         let mut first_error: Option<crate::error::KumoError> = None;
 
         for scheduled in deferred {
-            if let Err(err) = self.requeue_candidate(scheduled).await {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                } else {
-                    tracing::warn!(
-                        target: crate::logging::target::CRAWL,
-                        event = "scheduler.requeue_deferred_failed",
-                        error = %err,
-                        error_kind = err.kind().as_str(),
-                        "secondary error while returning deferred candidate to frontier"
-                    );
+            match self.return_candidate_once(scheduled).await {
+                CandidateCleanup::Released | CandidateCleanup::NonLeasedRequeuedClean => {}
+                CandidateCleanup::ReleaseFailed(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    } else {
+                        tracing::warn!(
+                            target: crate::logging::target::CRAWL,
+                            event = "scheduler.requeue_deferred_release_failed",
+                            error = %err,
+                            error_kind = err.kind().as_str(),
+                            "secondary lease release failure while returning deferred candidate to frontier"
+                        );
+                    }
+                }
+                CandidateCleanup::NonLeasedHealthStillLatched(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    } else {
+                        tracing::warn!(
+                            target: crate::logging::target::CRAWL,
+                            event = "scheduler.requeue_deferred_unverified",
+                            error = %err,
+                            error_kind = err.kind().as_str(),
+                            "attempted single non-leased deferred requeue; frontier health remains latched (cleanup outcome unverified against retained latch)"
+                        );
+                    }
                 }
             }
         }
@@ -397,6 +445,14 @@ impl CrawlScheduler {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    async fn requeue_deferred_healthy(
+        &self,
+        deferred: Vec<ScheduledRequest>,
+    ) -> Result<(), crate::error::KumoError> {
+        self.requeue_deferred_items(deferred).await?;
+        self.frontier.check_health().await
     }
 
     async fn classify_candidate(&self, queued: &FrontierRequest) -> CandidateState {
