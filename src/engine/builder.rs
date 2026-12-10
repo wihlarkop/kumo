@@ -53,6 +53,8 @@ pub struct CrawlEngine {
     pub(super) hooks: Vec<Arc<dyn crate::hooks::CrawlHook>>,
     pub(super) hook_error_policy: crate::hooks::HookErrorPolicy,
     pub(super) request_timeout: Option<Duration>,
+    pub(super) response_read_timeout: Option<Duration>,
+    pub(super) max_response_bytes: Option<usize>,
     pub(super) max_pages: Option<u64>,
     pub(super) max_items: Option<u64>,
     pub(super) max_duration: Option<Duration>,
@@ -94,6 +96,8 @@ impl Default for CrawlEngine {
             hooks: Vec::new(),
             hook_error_policy: crate::hooks::HookErrorPolicy::default(),
             request_timeout: None,
+            response_read_timeout: None,
+            max_response_bytes: None,
             max_pages: None,
             max_items: None,
             max_duration: None,
@@ -469,9 +473,9 @@ impl CrawlEngine {
     ///
     /// This callback configures the default reqwest client only. Lazily
     /// created per-proxy clients inherit Kumo's concurrency, request timeout,
-    /// User-Agent, cookie, and TCP keepalive policy, but arbitrary callback
-    /// customization is not replayed. The wreq-backed stealth client is also
-    /// configured separately.
+    /// response read timeout, max response byte policy, User-Agent, cookie,
+    /// and TCP keepalive policy, but arbitrary callback customization is not
+    /// replayed. The wreq-backed stealth client is also configured separately.
     ///
     /// # Example
     /// ```rust,ignore
@@ -522,10 +526,56 @@ impl CrawlEngine {
         self
     }
 
-    /// Set a per-request timeout. Requests exceeding this duration return `KumoError::Fetch`.
-    /// Default: no timeout.
+    /// Set a per-request total timeout (connect, headers, and full body).
+    /// Requests exceeding this duration return `KumoError::Fetch`.
+    /// Default: `None` (no total request timeout).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a per-read idle timeout for HTTP response headers and body frames
+    /// (forwarded to `reqwest::ClientBuilder::read_timeout`).
+    ///
+    /// Applies to both the primary `reqwest::Client` and lazily built per-proxy
+    /// clients. Unlike [`request_timeout`](Self::request_timeout), the timer
+    /// resets after each received chunk and leaves total request deadline
+    /// semantics intact. Requests exceeding this idle window return
+    /// `KumoError::Fetch`.
+    ///
+    /// Passing `Duration::ZERO` forwards `Duration::ZERO` without disabling the
+    /// timeout or introducing a new error variant, imposing a zero idle-read
+    /// budget where any read not immediately ready times out as `KumoError::Fetch`.
+    ///
+    /// Because `RobotsCache` shares the primary `reqwest::Client`, this read
+    /// timeout also applies to `robots.txt` fetches (which remain fail-open on
+    /// error/timeout; `robots.txt` body sizes are not capped here).
+    ///
+    /// Default: `None` (no idle read timeout).
+    pub fn response_read_timeout(mut self, timeout: Duration) -> Self {
+        self.response_read_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a maximum decoded entity-body size in bytes for standard and proxy
+    /// `HttpFetcher` responses.
+    ///
+    /// Enforced incrementally via `reqwest::Response::chunk()` after
+    /// `Content-Encoding` decompression (`gzip`, `brotli`, `deflate`) and before
+    /// text charset transcoding. Oversized responses fail with
+    /// `KumoError::ResponseTooLarge` without silent truncation, and are never
+    /// retried by `RetryPolicy` or `ErrorPolicy::Retry`.
+    ///
+    /// Passing `0` permits only empty (0-byte) entity bodies.
+    ///
+    /// Note: this caps decoded entity-body bytes only—it does not bound total
+    /// process RSS, compressed wire bytes, response headers, or UTF-8 expansion
+    /// during charset transcoding. Out of scope for stealth, browser, robots,
+    /// custom `Fetcher` implementations, and local disk cache hits.
+    ///
+    /// Default: `None` (unlimited).
+    pub fn max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
         self
     }
 }

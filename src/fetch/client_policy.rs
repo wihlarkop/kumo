@@ -7,6 +7,8 @@ const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 pub(crate) struct HttpClientPolicy {
     concurrency: usize,
     request_timeout: Option<Duration>,
+    response_read_timeout: Option<Duration>,
+    max_response_bytes: Option<usize>,
     user_agent: String,
     tcp_keepalive: Duration,
 }
@@ -20,6 +22,8 @@ impl HttpClientPolicy {
         Self {
             concurrency: concurrency.max(1),
             request_timeout,
+            response_read_timeout: None,
+            max_response_bytes: None,
             user_agent: user_agent.into(),
             tcp_keepalive: DEFAULT_TCP_KEEPALIVE,
         }
@@ -29,23 +33,47 @@ impl HttpClientPolicy {
         Self::new(DEFAULT_CONCURRENCY, None, user_agent)
     }
 
+    /// Configure an opt-in per-read idle timeout applied to both the primary
+    /// `reqwest::Client` and lazily built per-proxy clients.
+    ///
+    /// `Duration::ZERO` is forwarded verbatim to `reqwest::ClientBuilder::read_timeout`
+    /// without silent weakening or introducing a separate error variant. Because
+    /// `RobotsCache` shares the primary `reqwest::Client`, this read timeout also
+    /// applies to `robots.txt` fetches (which remain fail-open on timeout).
+    pub(crate) fn with_response_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.response_read_timeout = timeout;
+        self
+    }
+
+    /// Configure an opt-in cap on decoded HTTP response entity-body bytes.
+    pub(crate) fn with_max_response_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    pub(crate) fn max_response_bytes(&self) -> Option<usize> {
+        self.max_response_bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn concurrency(&self) -> usize {
         self.concurrency
     }
 
     pub(crate) fn reqwest_builder(&self) -> reqwest::ClientBuilder {
-        let builder = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .cookie_store(true)
             .user_agent(&self.user_agent)
             .pool_max_idle_per_host(self.concurrency)
             .tcp_keepalive(self.tcp_keepalive);
 
         if let Some(timeout) = self.request_timeout {
-            builder.timeout(timeout)
-        } else {
-            builder
+            builder = builder.timeout(timeout);
         }
+        if let Some(read_timeout) = self.response_read_timeout {
+            builder = builder.read_timeout(read_timeout);
+        }
+        builder
     }
 
     #[cfg(feature = "stealth")]

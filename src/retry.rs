@@ -144,8 +144,16 @@ impl RetryPolicy {
                 }
             }
             KumoError::Fetch(_) => self.retriable_statuses.is_empty(),
-            // Never retry parse, store, domain, depth, llm, or browser errors.
-            _ => false,
+            // Never retry response-size policy rejections or parse/store/domain/depth/llm/browser/hook errors.
+            KumoError::ResponseTooLarge { .. }
+            | KumoError::Parse { .. }
+            | KumoError::Store { .. }
+            | KumoError::InvalidUrl(_)
+            | KumoError::DepthExceeded
+            | KumoError::DomainNotAllowed(_)
+            | KumoError::Llm(_)
+            | KumoError::Browser(_)
+            | KumoError::Hook(_) => false,
         }
     }
 

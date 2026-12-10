@@ -1,5 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
+use bytes::Bytes;
+use encoding_rs::{Encoding, UTF_8};
+use mime::Mime;
+use reqwest::{Client, header::HeaderValue};
+use tokio::sync::RwLock;
+
 use super::{Fetcher, client_policy::HttpClientPolicy};
 use crate::{
     error::KumoError,
@@ -7,8 +13,8 @@ use crate::{
     logging::{event, target},
     middleware::FetchRequest,
 };
-use reqwest::Client;
-use tokio::sync::RwLock;
+
+const MAX_BOUNDED_INITIAL_CAPACITY: usize = 64 * 1024;
 
 /// HTTP fetcher backed by `reqwest`. Handles TLS, redirects, and cookies
 /// via the shared `Client` (which carries the cookie jar internally).
@@ -16,8 +22,9 @@ use tokio::sync::RwLock;
 /// When `request.proxy` is set by a `ProxyRotator` middleware, the fetcher
 /// lazily builds and caches a dedicated `Client` for that proxy URL so
 /// connection pooling is preserved across requests through the same proxy.
-/// Proxy clients inherit Kumo's User-Agent, pool size, request timeout, and
-/// TCP keepalive policy while retaining isolated cookie jars and pools.
+/// Proxy clients inherit Kumo's User-Agent, pool size, request timeout,
+/// response read timeout, max decoded response bytes, and TCP keepalive policy
+/// while retaining isolated cookie jars and pools.
 #[derive(Debug)]
 pub struct HttpFetcher {
     client: Client,
@@ -39,6 +46,15 @@ impl HttpFetcher {
             policy,
             proxy_clients: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Enforce an opt-in decoded entity-body limit (`max_bytes`) on responses
+    /// fetched through both direct and per-proxy paths.
+    ///
+    /// Passing `0` permits only empty (0-byte) response bodies.
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.policy = self.policy.with_max_response_bytes(Some(max_bytes));
+        self
     }
 
     async fn client_for(&self, request: &FetchRequest) -> Result<Client, KumoError> {
@@ -91,10 +107,30 @@ impl Fetcher for HttpFetcher {
         let is_text =
             super::is_text_content_type_header(headers.get(reqwest::header::CONTENT_TYPE));
 
-        let body = if is_text {
-            ResponseBody::Text(res.text().await.map_err(KumoError::Fetch)?)
-        } else {
-            ResponseBody::Bytes(res.bytes().await.map_err(KumoError::Fetch)?)
+        let body = match self.policy.max_response_bytes() {
+            None => {
+                // Unlimited fast path: preserves reqwest::Response::text()/bytes() behavior.
+                // Note that reqwest::Response::text() is feature-dependent: with Kumo's default
+                // `reqwest` features (`charset` disabled), it performs lossy UTF-8 decoding
+                // without `charset=` transcoding or BOM stripping; if `reqwest/charset` is
+                // unified by another feature/dependency, reqwest uses `text_with_charset("utf-8")`.
+                if is_text {
+                    ResponseBody::Text(res.text().await.map_err(KumoError::Fetch)?)
+                } else {
+                    ResponseBody::Bytes(res.bytes().await.map_err(KumoError::Fetch)?)
+                }
+            }
+            Some(max_bytes) => {
+                let raw = read_bounded_bytes(res, request.url(), status, max_bytes).await?;
+                if is_text {
+                    ResponseBody::Text(decode_bounded_text(
+                        raw,
+                        headers.get(reqwest::header::CONTENT_TYPE),
+                    ))
+                } else {
+                    ResponseBody::Bytes(Bytes::from(raw))
+                }
+            }
         };
         let elapsed = start.elapsed();
         let byte_count = match &body {
@@ -120,6 +156,98 @@ impl Fetcher for HttpFetcher {
             body,
         ))
     }
+}
+
+/// Incrementally read at most `max_bytes` decoded entity-body bytes using `Response::chunk()`.
+///
+/// With `reqwest`'s enabled decompression features (`gzip`, `brotli`, `deflate`),
+/// `Response::chunk()` yields decompressed entity-body frames from `tower_http`'s
+/// `DecompressionBody`. `Response::content_length()` is used only as a reliable
+/// pre-read hint (it returns `None` for chunked or auto-decompressed responses).
+/// Accumulation is checked prior to buffer growth and never silently truncates;
+/// `max_bytes == 0` permits only an empty body.
+async fn read_bounded_bytes(
+    mut res: reqwest::Response,
+    url: &str,
+    status: u16,
+    max_bytes: usize,
+) -> Result<Vec<u8>, KumoError> {
+    if let Some(exact_len) = res.content_length()
+        && u64::try_from(max_bytes).is_ok_and(|limit| exact_len > limit)
+    {
+        return Err(KumoError::response_too_large(url, status, max_bytes, None));
+    }
+
+    let initial_cap = res
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| {
+            len.min(max_bytes).min(MAX_BOUNDED_INITIAL_CAPACITY)
+        });
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = res.chunk().await.map_err(KumoError::Fetch)? {
+        if chunk.is_empty() {
+            continue;
+        }
+
+        let Some(new_len) = buf.len().checked_add(chunk.len()) else {
+            let received = (buf.len() as u64).checked_add(chunk.len() as u64);
+            return Err(KumoError::response_too_large(
+                url, status, max_bytes, received,
+            ));
+        };
+        if new_len > max_bytes {
+            let received = u64::try_from(new_len).ok();
+            return Err(KumoError::response_too_large(
+                url, status, max_bytes, received,
+            ));
+        }
+
+        // Cap capacity growth at `max_bytes` so `Vec` doubling does not allocate 2x `max_bytes`.
+        if new_len > buf.capacity() {
+            let target_cap = new_len.saturating_mul(2).min(max_bytes).max(new_len);
+            buf.reserve_exact(target_cap - buf.len());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Decode a bounded entity body as text using `reqwest`'s `charset`-enabled decoding contract:
+/// parse `Content-Type` with `mime::Mime`, resolve `charset` via `Encoding::for_label` with
+/// `UTF_8` fallback, and decode with BOM sniffing/stripping and `U+FFFD` replacement.
+///
+/// Reuses `bytes` in place without copying when decoding UTF-8 without a leading BOM.
+fn decode_bounded_text(bytes: Vec<u8>, content_type: Option<&HeaderValue>) -> String {
+    let parsed_ct = content_type
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Mime>().ok());
+    let encoding_name = parsed_ct
+        .as_ref()
+        .and_then(|mime| {
+            mime.get_param(mime::CHARSET)
+                .map(|charset| charset.as_str())
+        })
+        .unwrap_or("utf-8");
+    let encoding = Encoding::for_label(encoding_name.as_bytes()).unwrap_or(UTF_8);
+
+    let has_bom = bytes.starts_with(b"\xEF\xBB\xBF")
+        || bytes.starts_with(b"\xFE\xFF")
+        || bytes.starts_with(b"\xFF\xFE");
+
+    let bytes = if encoding == UTF_8 && !has_bom {
+        match String::from_utf8(bytes) {
+            Ok(text) => return text,
+            Err(err) => err.into_bytes(),
+        }
+    } else {
+        bytes
+    };
+
+    let (text, _, _) = encoding.decode(&bytes);
+    text.into_owned()
 }
 
 #[cfg(test)]
