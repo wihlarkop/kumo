@@ -180,14 +180,36 @@ jobs:
               return record
 
           def verify_main_ancestry(candidate_sha):
-              comparison = json.loads(subprocess.check_output([
-                  "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{candidate_sha}...main"
-              ], text=True))
-              base_sha = (comparison.get("base_commit") or {}).get("sha")
-              main_sha = (comparison.get("head_commit") or {}).get("sha")
-              merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
-              if (base_sha != candidate_sha or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
-                      or merge_base_sha != candidate_sha or comparison.get("status") not in {"ahead", "identical"}):
+              if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+                  fail("candidate SHA is malformed during main ancestry verification")
+              repository = os.environ["GITHUB_REPOSITORY"]
+              try:
+                  main_ref = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+                  ))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not resolve actual main ref: {error}")
+              if not isinstance(main_ref, dict):
+                  fail("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit"
+                      or not isinstance(main_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  fail("Git ref API returned a malformed main commit identity")
+              try:
+                  comparison = json.loads(subprocess.check_output([
+                      "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+                  ], text=True))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not compare candidate against resolved main SHA: {error}")
+              base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+              merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+              behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+              if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                      or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                      or comparison.get("status") not in ("ahead", "identical")
+                      or type(behind_by) is not int or behind_by != 0):
                   fail("candidate is not reachable from the actual main ref")
 
           event = os.environ["EVENT_NAME"]
@@ -590,14 +612,36 @@ jobs:
               return candidate[:3] == floor[:3]
 
           def verify_main_ancestry(candidate_sha):
-              comparison = json.loads(subprocess.check_output([
-                  "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{candidate_sha}...main"
-              ], text=True))
-              base_sha = (comparison.get("base_commit") or {}).get("sha")
-              main_sha = (comparison.get("head_commit") or {}).get("sha")
-              merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
-              if (base_sha != candidate_sha or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
-                      or merge_base_sha != candidate_sha or comparison.get("status") not in {"ahead", "identical"}):
+              if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+                  fail("candidate SHA is malformed during main ancestry verification")
+              repository = os.environ["GITHUB_REPOSITORY"]
+              try:
+                  main_ref = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+                  ))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not resolve actual main ref: {error}")
+              if not isinstance(main_ref, dict):
+                  fail("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit"
+                      or not isinstance(main_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  fail("Git ref API returned a malformed main commit identity")
+              try:
+                  comparison = json.loads(subprocess.check_output([
+                      "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+                  ], text=True))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not compare candidate against resolved main SHA: {error}")
+              base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+              merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+              behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+              if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                      or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                      or comparison.get("status") not in ("ahead", "identical")
+                      or type(behind_by) is not int or behind_by != 0):
                   fail("candidate is not reachable from the actual main ref")
 
           def unique_object(pairs):
@@ -696,15 +740,34 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json, os, re, subprocess
-          comparison = json.loads(subprocess.check_output([
-              "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{os.environ['CANDIDATE_SHA']}...main"
-          ], text=True))
-          base_sha = (comparison.get("base_commit") or {}).get("sha")
-          main_sha = (comparison.get("head_commit") or {}).get("sha")
-          merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
-          if (base_sha != os.environ["CANDIDATE_SHA"] or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
-                  or merge_base_sha != os.environ["CANDIDATE_SHA"]
-                  or comparison.get("status") not in {"ahead", "identical"}):
+          candidate_sha = os.environ["CANDIDATE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+              raise SystemExit("candidate SHA is malformed during main ancestry verification")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          try:
+              main_ref = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+              ))
+              if not isinstance(main_ref, dict):
+                  raise SystemExit("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit" or not isinstance(main_sha, str)
+                      or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  raise SystemExit("Git ref API returned a malformed main commit identity")
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+              ], text=True))
+          except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+              raise SystemExit(f"could not verify candidate ancestry against main: {error}")
+          base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+          merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+          behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+          if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                  or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                  or comparison.get("status") not in ("ahead", "identical")
+                  or type(behind_by) is not int or behind_by != 0):
               raise SystemExit("published candidate is no longer reachable from the actual main ref")
           tag_ref = "refs/tags/" + os.environ["TAG"]
           lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
@@ -916,15 +979,34 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json, os, re, subprocess
-          comparison = json.loads(subprocess.check_output([
-              "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{os.environ['CANDIDATE_SHA']}...main"
-          ], text=True))
-          base_sha = (comparison.get("base_commit") or {}).get("sha")
-          main_sha = (comparison.get("head_commit") or {}).get("sha")
-          merge_base_sha = (comparison.get("merge_base_commit") or {}).get("sha")
-          if (base_sha != os.environ["CANDIDATE_SHA"] or not re.fullmatch(r"[0-9a-f]{40}", str(main_sha))
-                  or merge_base_sha != os.environ["CANDIDATE_SHA"]
-                  or comparison.get("status") not in {"ahead", "identical"}):
+          candidate_sha = os.environ["CANDIDATE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+              raise SystemExit("candidate SHA is malformed during main ancestry verification")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          try:
+              main_ref = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+              ))
+              if not isinstance(main_ref, dict):
+                  raise SystemExit("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit" or not isinstance(main_sha, str)
+                      or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  raise SystemExit("Git ref API returned a malformed main commit identity")
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+              ], text=True))
+          except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+              raise SystemExit(f"could not verify candidate ancestry against main: {error}")
+          base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+          merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+          behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+          if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                  or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                  or comparison.get("status") not in ("ahead", "identical")
+                  or type(behind_by) is not int or behind_by != 0):
               raise SystemExit("published candidate is no longer reachable from the actual main ref")
           tag_ref = "refs/tags/" + os.environ["TAG"]
           lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
