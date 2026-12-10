@@ -250,7 +250,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 if fi.args.llm_fallback.is_some() {
                     let field_str = fi.name.to_string();
                     let var = quote::format_ident!("__field_{}", fi.name);
-                    let from_llm = quote::format_ident!("__field_{}_from_llm", fi.name);
+                    let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
                     let conversion = match fi.kind {
                         FieldKind::Required(ValueKind::String)
                         | FieldKind::Optional(ValueKind::String) => quote! {
@@ -289,13 +289,20 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                         },
                         _ => quote! { ::std::option::Option::None },
                     };
+                    let source_mark = if matches!(
+                        fi.kind,
+                        FieldKind::Required(ValueKind::Scalar(ScalarKind::Float))
+                            | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Float))
+                    ) {
+                        quote! { if #var.is_some() { #from_llm = true; } }
+                    } else {
+                        quote! {}
+                    };
                     Some(quote! {
                         if #var.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true) {
                             #var = (#conversion)
                                 .filter(|s| !s.trim().is_empty());
-                            if #var.is_some() {
-                                #from_llm = true;
-                            }
+                            #source_mark
                         }
                     })
                 } else {
@@ -326,9 +333,16 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let llm_source_flags: Vec<TokenStream2> = field_infos
         .iter()
-        .filter(|fi| fi.args.llm_fallback.is_some())
+        .filter(|fi| {
+            fi.args.llm_fallback.is_some()
+                && matches!(
+                    fi.kind,
+                    FieldKind::Required(ValueKind::Scalar(ScalarKind::Float))
+                        | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Float))
+                )
+        })
         .map(|fi| {
-            let from_llm = quote::format_ident!("__field_{}_from_llm", fi.name);
+            let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
             quote! { let mut #from_llm = false; }
         })
         .collect();
@@ -355,7 +369,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     let finite_check = if scalar == ScalarKind::Float
                         && fi.args.llm_fallback.is_some()
                     {
-                        let from_llm = quote::format_ident!("__field_{}_from_llm", fi.name);
+                        let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
                         quote! {
                             if #from_llm && !__parsed.is_finite() {
                                 return ::std::result::Result::Err(
@@ -404,7 +418,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     let finite_check = if scalar == ScalarKind::Float
                         && fi.args.llm_fallback.is_some()
                     {
-                        let from_llm = quote::format_ident!("__field_{}_from_llm", fi.name);
+                        let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
                         quote! {
                             if #from_llm && !__parsed.is_finite() {
                                 return ::std::result::Result::Err(
