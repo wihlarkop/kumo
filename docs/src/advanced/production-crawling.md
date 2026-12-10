@@ -148,7 +148,14 @@ preflight. See [HTTP Cache](http-cache.md) for the managed cache boundary.
 Global concurrency is only useful when the scheduler can run enough eligible
 requests. For one public domain, the real limit is usually
 `PolitenessPolicy::per_domain_concurrency()` plus the per-domain delay and any
-robots crawl delay. For managed HTTP, `timings.fetch` includes robots and
+robots crawl delay. Managed HTTP leaves queued requests in the frontier
+when their initial hostname is already preparing a hop, at send capacity,
+or cooling down. An existing chain preparing or waiting for a destination
+also counts against new dispatch for that hostname. Request middleware
+can change the hostname and each hop checks its actual destination.
+Each started chain retains its logical task slot and original lease, so
+chains that converge on a constrained destination can still fill the
+global task limit. For managed HTTP, `timings.fetch` includes robots and
 per-hop admission waits inside the fetch operation. `Response::elapsed()`
 measures application network time for the chain. Opaque fetch timing starts
 after the engine's initial preflight.

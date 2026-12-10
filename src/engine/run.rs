@@ -969,6 +969,7 @@ async fn run_crawl_loop_body(
                     stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
                     break;
                 }
+                _ = scheduler.managed_wake().notified(), if fetcher.is_managed() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
             }
             continue;
@@ -979,6 +980,10 @@ async fn run_crawl_loop_body(
         tokio::pin!(scheduler_sleep);
 
         tokio::select! {
+            _ = scheduler.managed_wake().notified(),
+                if fetcher.is_managed() && !shutting_down && state.join_set.len() < concurrency => {
+                continue;
+            }
             _ = &mut scheduler_sleep, if next_wake.is_some() => {
                 continue;
             }

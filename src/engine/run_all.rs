@@ -49,6 +49,7 @@ impl CrawlEngine {
         let politeness_policy = self.politeness_policy;
         let fingerprint_policy = self.fingerprint_policy;
         let stats_checkpoint = self.stats_checkpoint;
+        let managed_wake = Arc::new(tokio::sync::Notify::new());
 
         let spider_entries: Vec<(Arc<dyn ErasedSpider>, Arc<CrawlScheduler>)> = self
             .spiders
@@ -56,8 +57,12 @@ impl CrawlEngine {
             .map(|sp| {
                 let frontier: Arc<dyn Frontier> = Arc::new(MemoryFrontier::new(self.max_urls));
                 let scheduler = Arc::new(
-                    CrawlScheduler::from_arc(frontier, politeness_policy.clone())
-                        .with_fingerprint_policy(fingerprint_policy.clone()),
+                    CrawlScheduler::from_arc_with_managed_wake(
+                        frontier,
+                        politeness_policy.clone(),
+                        managed_wake.clone(),
+                    )
+                    .with_fingerprint_policy(fingerprint_policy.clone()),
                 );
                 (sp, scheduler)
             })
@@ -351,6 +356,7 @@ impl CrawlEngine {
                         }
                         break;
                     }
+                    _ = managed_wake.notified(), if fetcher.is_managed() => {}
                     _ = tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))) => {}
                 }
                 continue;
@@ -362,6 +368,10 @@ impl CrawlEngine {
             tokio::pin!(scheduler_sleep);
 
             tokio::select! {
+                _ = managed_wake.notified(),
+                    if fetcher.is_managed() && !shutting_down && join_set.len() < concurrency => {
+                    continue;
+                }
                 _ = &mut scheduler_sleep, if next_wake.is_some() => {
                     continue;
                 }

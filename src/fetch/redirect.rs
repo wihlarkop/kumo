@@ -7,8 +7,8 @@ use std::{
 use reqwest::{
     Method, StatusCode,
     header::{
-        AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, PROXY_AUTHORIZATION,
-        REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
+        AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+        PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
     },
 };
 use tokio::time::Instant;
@@ -94,13 +94,12 @@ impl ManagedHttp {
     async fn fetch_hops(
         &self,
         request: &FetchRequest,
-        admission: ManagedAdmission,
+        mut admission: ManagedAdmission,
         deadline: &Deadline,
         allowed: impl Fn(&Url) -> bool,
     ) -> Result<Response, ManagedFailure> {
         let client = self.http.client_for(request).await?;
         let mut next_request = HttpFetcher::build_request(&client, request)?;
-        let mut generated_referer = None;
         let mut network_time = Duration::ZERO;
 
         let mut waited_for_robots = false;
@@ -114,19 +113,17 @@ impl ManagedHttp {
                 return Err(ManagedFailure::DomainDenied);
             }
 
-            let mut outgoing = next_request
+            let outgoing = next_request
                 .try_clone()
                 .expect("managed HTTP request body is buffered");
-            if let Some(referer) = generated_referer.take() {
-                outgoing.headers_mut().insert(REFERER, referer);
-            }
 
+            let hop = admission.begin_hop(domain);
             let mut permit = loop {
                 let approval = self
                     .check_robots(url, deadline, &mut waited_for_robots)
                     .await?;
                 let delay = approval.as_ref().and_then(|approval| approval.crawl_delay);
-                let permit = admission.acquire(domain, delay).await;
+                let permit = hop.acquire(delay).await;
                 if approval.is_none_or(|approval| approval.is_current(permit.waited)) {
                     break permit;
                 }
@@ -136,6 +133,7 @@ impl ManagedHttp {
             };
             deadline.check()?;
             permit.start();
+            drop(hop);
             let sent_at = std::time::Instant::now();
             let (response, target) = send_without_following(&client, outgoing)
                 .await
@@ -163,16 +161,12 @@ impl ManagedHttp {
             if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
                 return Err(ManagedHttpError::UnsupportedRedirectTarget.into());
             }
-            generated_referer = redirect_referer(url, &target);
-            let cross_origin = url.scheme() != target.scheme()
-                || url.host_str() != target.host_str()
-                || url.port_or_known_default() != target.port_or_known_default();
             // Only the initial request builder handles URL credentials. A
             // redirect target cannot introduce new authorization via userinfo.
             let _ = target.set_username("");
             let _ = target.set_password(None);
             target.set_fragment(None);
-            apply_redirect(&mut next_request, target, status, cross_origin);
+            apply_redirect(&mut next_request, target, status);
         }
         unreachable!("the final iteration either returns a response or enforces the hop limit")
     }
@@ -245,12 +239,16 @@ fn redirect_referer(previous: &Url, next: &Url) -> Option<reqwest::header::Heade
     referer.as_str().parse().ok()
 }
 
-fn apply_redirect(
-    request: &mut reqwest::Request,
-    target: Url,
-    status: StatusCode,
-    cross_origin: bool,
-) {
+fn apply_redirect(request: &mut reqwest::Request, target: Url, status: StatusCode) {
+    let previous = request.url();
+    let cross_origin = previous.scheme() != target.scheme()
+        || previous.host_str() != target.host_str()
+        || previous.port_or_known_default() != target.port_or_known_default();
+    if let Some(referer) = redirect_referer(previous, &target) {
+        request.headers_mut().insert(REFERER, referer);
+    } else {
+        request.headers_mut().remove(REFERER);
+    }
     if status == StatusCode::SEE_OTHER
         || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
             && request.method() == Method::POST)
@@ -272,7 +270,13 @@ fn apply_redirect(
     if cross_origin {
         // Once removed, caller-supplied credentials stay removed for the rest
         // of the chain. Reqwest's selected client's jar still handles cookies.
-        for header in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
+        for header in [
+            AUTHORIZATION,
+            COOKIE,
+            HOST,
+            PROXY_AUTHORIZATION,
+            WWW_AUTHENTICATE,
+        ] {
             request.headers_mut().remove(header);
         }
         request.headers_mut().remove("cookie2");
