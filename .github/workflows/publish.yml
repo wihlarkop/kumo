@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       crate:
-        description: "Crate to publish"
+        description: "Crate to verify or publish"
         required: true
         default: "kumo"
         type: choice
@@ -16,171 +16,1029 @@ on:
           - kumo
           - kumo-derive
       dry_run_only:
-        description: "Only run publish dry-run"
+        description: "Only run checks and publish dry-run (never uses a registry token)"
         required: true
         default: true
         type: boolean
 
+permissions: {}
+
+concurrency:
+  group: crates-io-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: write
-
 jobs:
-  publish:
-    name: Publish to crates.io
+  preflight:
+    name: Preflight and package verification
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      crate: ${{ steps.candidate.outputs.crate }}
+      version: ${{ steps.candidate.outputs.version }}
+      derive_version: ${{ steps.candidate.outputs.derive_version }}
+      derive_requirement: ${{ steps.candidate.outputs.derive_requirement }}
+      lock_sha256: ${{ steps.candidate.outputs.lock_sha256 }}
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      should_publish: ${{ steps.candidate.outputs.should_publish }}
+      candidate_exists: ${{ steps.candidate.outputs.candidate_exists }}
+      derive_available: ${{ steps.candidate.outputs.derive_available }}
+      derive_yanked: ${{ steps.candidate.outputs.derive_yanked }}
+      derive_compatibility_ok: ${{ steps.candidate.outputs.derive_compatibility_ok }}
+      derive_compatibility_reason: ${{ steps.candidate.outputs.derive_compatibility_reason }}
+      rustc_release: ${{ steps.toolchain.outputs.rustc_release }}
+      toolchain_identity: ${{ steps.toolchain.outputs.identity }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out the exact event commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install Rust toolchain
+      - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
-
-      - name: Resolve crate version
-        id: release
+      - name: Record toolchain identity
+        id: toolchain
         shell: bash
         run: |
           set -euo pipefail
+          rustc_release="$(rustc -Vv | sed -n 's/^release: //p')"
+          identity="$(rustc --version) | $(rustc -Vv | sed -n 's/^host: //p') | $(rustc -Vv | sed -n 's/^commit-hash: //p') | $(cargo --version)"
+          test -n "$rustc_release"
+          echo "rustc_release=$rustc_release" >> "$GITHUB_OUTPUT"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
 
-          if [[ "${GITHUB_REF_NAME}" == kumo-derive-v* ]]; then
-            crate="kumo-derive"
-            version="${GITHUB_REF_NAME#kumo-derive-v}"
-          elif [[ "${GITHUB_REF_NAME}" == kumo-v* ]]; then
-            crate="kumo"
-            version="${GITHUB_REF_NAME#kumo-v}"
-          else
-            crate="${{ inputs.crate }}"
-            version="$(cargo metadata --no-deps --format-version 1 \
-              | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')"
+      - name: Validate event, package identities, lockfile, and registry state
+        id: candidate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_CRATE: ${{ inputs.crate }}
+          DRY_RUN_ONLY: ${{ inputs.dry_run_only }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, new_url):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+
+          def fail(message):
+              raise SystemExit(message)
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      fail(f"duplicate JSON field: {key}")
+                  result[key] = value
+              return result
+
+          def fetch_exact(url, allow_404=False, max_bytes=2_000_000):
+              request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      if response.geturl() != url:
+                          fail(f"unexpected registry redirect: {url} -> {response.geturl()}")
+                      if response.status != 200:
+                          fail(f"unexpected HTTP {response.status} for {url}")
+                      body = response.read(max_bytes + 1)
+              except urllib.error.HTTPError as error:
+                  if allow_404 and error.code == 404 and error.geturl() == url:
+                      return None
+                  fail(f"unexpected HTTP {error.code} for {url}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  fail(f"registry transport failure for {url}: {error}")
+              if len(body) > max_bytes:
+                  fail(f"oversized registry response for {url}")
+              return body
+
+          def fetch_json(url, allow_404=False):
+              body = fetch_exact(url, allow_404=allow_404)
+              if body is None:
+                  return None
+              try:
+                  return json.loads(body, object_pairs_hook=unique_object)
+              except (ValueError, UnicodeError) as error:
+                  fail(f"malformed registry JSON from {url}: {error}")
+
+          MIN_COMPATIBLE_DERIVE = (0, 2, 0)
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
+              if not match:
+                  fail(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  fail(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_matches(requirement, version):
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
+              if candidate < floor:
+                  return False
+              if floor[0] > 0:
+                  return candidate[0] == floor[0]
+              if floor[1] > 0:
+                  return candidate[:2] == floor[:2]
+              return candidate[:3] == floor[:3]
+
+          def registry_version(crate, version):
+              url = f"https://crates.io/api/v1/crates/{crate}/{version}"
+              payload = fetch_json(url, allow_404=True)
+              if payload is None:
+                  return None
+              if not isinstance(payload, dict) or not isinstance(payload.get("version"), dict):
+                  fail(f"malformed version response for {crate}@{version}")
+              record = payload["version"]
+              if record.get("crate") != crate or record.get("num") != version or not isinstance(record.get("yanked"), bool):
+                  fail(f"registry identity mismatch for {crate}@{version}")
+              return record
+
+          def verify_main_ancestry(candidate_sha):
+              if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+                  fail("candidate SHA is malformed during main ancestry verification")
+              repository = os.environ["GITHUB_REPOSITORY"]
+              try:
+                  main_ref = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+                  ))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not resolve actual main ref: {error}")
+              if not isinstance(main_ref, dict):
+                  fail("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit"
+                      or not isinstance(main_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  fail("Git ref API returned a malformed main commit identity")
+              try:
+                  comparison = json.loads(subprocess.check_output([
+                      "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+                  ], text=True))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not compare candidate against resolved main SHA: {error}")
+              base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+              merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+              behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+              if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                      or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                      or comparison.get("status") not in ("ahead", "identical")
+                      or type(behind_by) is not int or behind_by != 0):
+                  fail("candidate is not reachable from the actual main ref")
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["EVENT_REF"]
+          ref_name = os.environ["EVENT_REF_NAME"]
+          sha = os.environ["EVENT_SHA"]
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
+              fail("checkout does not match the event SHA")
+          verify_main_ancestry(sha)
+
+          root_manifest_path = Path("Cargo.toml").resolve()
+          derive_manifest_path = Path("kumo-derive/Cargo.toml").resolve()
+          root_manifest = tomllib.loads(root_manifest_path.read_text(encoding="utf-8"))
+          derive_manifest = tomllib.loads(derive_manifest_path.read_text(encoding="utf-8"))
+          if root_manifest.get("package", {}).get("name") != "kumo" or derive_manifest.get("package", {}).get("name") != "kumo-derive":
+              fail("workspace manifest paths do not identify the expected crates")
+          core_version = root_manifest["package"]["version"]
+          derive_version = derive_manifest["package"]["version"]
+          derive_dependency = root_manifest.get("dependencies", {}).get("kumo-derive")
+          if not isinstance(derive_dependency, dict) or not isinstance(derive_dependency.get("version"), str):
+              fail("core manifest has a missing or ambiguous kumo-derive dependency")
+          derive_requirement = derive_dependency["version"]
+
+          with Path("Cargo.lock").open("rb") as lock_file:
+              lock = tomllib.load(lock_file)
+          local_lock_records = {
+              name: [item for item in lock.get("package", []) if item.get("name") == name and item.get("source") is None]
+              for name in ("kumo", "kumo-derive")
+          }
+          for name, expected in (("kumo", core_version), ("kumo-derive", derive_version)):
+              records = local_lock_records[name]
+              if len(records) != 1 or records[0].get("version") != expected:
+                  fail(f"missing or ambiguous local Cargo.lock identity for {name}@{expected}")
+
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--all-features", "--locked", "--format-version", "1"], text=True
+          ))
+          def package_for_manifest(path, name, version):
+              matches = [pkg for pkg in metadata.get("packages", [])
+                         if Path(pkg.get("manifest_path", "")).resolve() == path]
+              if len(matches) != 1 or matches[0].get("name") != name or matches[0].get("version") != version:
+                  fail(f"missing or ambiguous Cargo metadata identity for {name}@{version}")
+              return matches[0]
+
+          core_package = package_for_manifest(root_manifest_path, "kumo", core_version)
+          derive_package = package_for_manifest(derive_manifest_path, "kumo-derive", derive_version)
+          derive_deps = [dep for dep in core_package.get("dependencies", []) if dep.get("name") == "kumo-derive"]
+          dependency_path = derive_deps[0].get("path") if len(derive_deps) == 1 else None
+          if (not isinstance(dependency_path, str) or not dependency_path
+                  or derive_deps[0].get("source") is not None
+                  or not Path(dependency_path).is_dir()
+                  or Path(dependency_path).resolve() != derive_manifest_path.parent):
+              fail("Cargo metadata does not resolve the unique core derive dependency to the workspace member")
+          if not requirement_matches(derive_requirement, derive_version):
+              fail("core derive requirement does not include the locked workspace derive version")
+          root_node = next((node for node in (metadata.get("resolve") or {}).get("nodes", []) if node.get("id") == core_package["id"]), None)
+          resolved_edges = [edge for edge in (root_node or {}).get("deps", []) if edge.get("pkg") == derive_package["id"]]
+          if root_node is None or len(resolved_edges) != 1:
+              fail("Cargo did not resolve exactly one core-to-workspace-derive edge")
+
+          if event == "push":
+              if not ref.startswith("refs/tags/"):
+                  fail("push publication is allowed only from a release tag")
+              if ref_name.startswith("kumo-derive-v"):
+                  crate, version = "kumo-derive", ref_name.removeprefix("kumo-derive-v")
+              elif ref_name.startswith("kumo-v"):
+                  crate, version = "kumo", ref_name.removeprefix("kumo-v")
+              else:
+                  fail(f"unsupported release tag: {ref_name}")
+              prefix = "kumo-derive-v" if crate == "kumo-derive" else "kumo-v"
+              manifest_version = derive_version if crate == "kumo-derive" else core_version
+              if ref_name != prefix + manifest_version:
+                  fail(f"tag {ref_name} does not exactly match manifest version {manifest_version}")
+              should_publish = True
+          elif event == "workflow_dispatch":
+              crate = os.environ.get("INPUT_CRATE", "")
+              if crate not in {"kumo", "kumo-derive"}:
+                  fail("manual crate selection must be kumo or kumo-derive")
+              version = core_version if crate == "kumo" else derive_version
+              dry_run = os.environ.get("DRY_RUN_ONLY", "")
+              if dry_run not in {"true", "false"}:
+                  fail("manual dry_run_only must be an explicit boolean")
+              if ref.startswith("refs/tags/"):
+                  prefix = "kumo-v" if crate == "kumo" else "kumo-derive-v"
+                  if ref_name != prefix + version:
+                      fail("manual tag ref does not exactly match selected crate and manifest version")
+              elif ref == "refs/heads/main" and dry_run == "true":
+                  pass
+              else:
+                  fail("manual runs require main for dry-run or the exact candidate tag")
+              should_publish = dry_run == "false"
+          else:
+              fail(f"unsupported event: {event}")
+
+          manifest_version = core_version if crate == "kumo" else derive_version
+          if version != manifest_version:
+              fail("selected candidate version differs from its package manifest")
+
+          candidate_record = registry_version(crate, version)
+          candidate_exists = candidate_record is not None
+          derive_record = None
+          derive_available = "not-applicable"
+          derive_yanked = "not-applicable"
+          if crate == "kumo":
+              derive_record = registry_version("kumo-derive", derive_version)
+              derive_available = str(derive_record is not None).lower()
+              derive_yanked = str(derive_record["yanked"]).lower() if derive_record is not None else "unknown"
+
+          compatibility_ok = True
+          compatibility_reason = "not-applicable"
+          derive_source = Path("kumo-derive/src/lib.rs").read_text(encoding="utf-8")
+          if "::kumo::__private" in derive_source:
+              candidate_line = stable_version(derive_version)
+              requirement_line = requirement_floor(derive_requirement)
+              compatibility_ok = (
+                  candidate_line >= MIN_COMPATIBLE_DERIVE
+                  and requirement_line >= MIN_COMPATIBLE_DERIVE
+                  and requirement_matches(derive_requirement, derive_version)
+              )
+              compatibility_reason = (
+                  "derive candidate and core requirement use the compatible 0.2.0-or-later line"
+                  if compatibility_ok else
+                  "macro expansion requires kumo::__private: derive candidate and core requirement must both "
+                  "exclude the incompatible 0.1.x line and admit the exact candidate"
+              )
+
+          output = os.environ["GITHUB_OUTPUT"]
+          with open(output, "a", encoding="utf-8") as stream:
+              stream.write(f"crate={crate}\nversion={version}\nderive_version={derive_version}\n")
+              stream.write(f"derive_requirement={derive_requirement}\n")
+              stream.write(f"lock_sha256={hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest()}\n")
+              stream.write(f"candidate_sha={sha}\nshould_publish={str(should_publish).lower()}\n")
+              stream.write(f"candidate_exists={str(candidate_exists).lower()}\n")
+              stream.write(f"derive_available={derive_available}\nderive_yanked={derive_yanked}\n")
+              stream.write(f"derive_compatibility_ok={str(compatibility_ok).lower()}\n")
+              stream.write(f"derive_compatibility_reason={compatibility_reason}\n")
+          PY
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Verify package contents
+        shell: bash
+        env:
+          CRATE: ${{ steps.candidate.outputs.crate }}
+        run: |
+          set -euo pipefail
+          cargo package --list -p "$CRATE" --locked
+          cargo package -p "$CRATE" --locked
+
+      - name: Run publish dry-run before publication eligibility is enforced
+        shell: bash
+        env:
+          CRATE: ${{ steps.candidate.outputs.crate }}
+        run: |
+          set -euo pipefail
+          cargo publish --dry-run -p "$CRATE" --locked
+
+      - name: Verify normalized core package resolves the intended registry derive
+        if: steps.candidate.outputs.crate == 'kumo'
+        shell: bash
+        env:
+          CORE_VERSION: ${{ steps.candidate.outputs.version }}
+          DERIVE_VERSION: ${{ steps.candidate.outputs.derive_version }}
+          DERIVE_REQUIREMENT: ${{ steps.candidate.outputs.derive_requirement }}
+          SHOULD_PUBLISH: ${{ steps.candidate.outputs.should_publish }}
+          DERIVE_COMPATIBILITY_OK: ${{ steps.candidate.outputs.derive_compatibility_ok }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tarfile
+          import tempfile
+          import tomllib
+          from pathlib import Path, PurePosixPath
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
+              if not match:
+                  raise SystemExit(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  raise SystemExit(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_matches(requirement, version):
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
+              if candidate < floor:
+                  return False
+              if floor[0] > 0:
+                  return candidate[0] == floor[0]
+              if floor[1] > 0:
+                  return candidate[:2] == floor[:2]
+              return candidate[:3] == floor[:3]
+
+          archive_path = Path("target/package") / f"kumo-{os.environ['CORE_VERSION']}.crate"
+          if not archive_path.is_file():
+              raise SystemExit(f"normalized package archive is missing: {archive_path}")
+          with tempfile.TemporaryDirectory(prefix="kumo-normalized-package-") as temporary:
+              root = Path(temporary)
+              with tarfile.open(archive_path, "r:gz") as archive:
+                  members = archive.getmembers()
+                  if len(members) > 5000 or sum(max(member.size, 0) for member in members) > 100_000_000:
+                      raise SystemExit("normalized package archive exceeds bounds")
+                  for member in members:
+                      path = PurePosixPath(member.name)
+                      if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+                          raise SystemExit(f"unsafe or unsupported package entry: {member.name}")
+                      destination = root.joinpath(*path.parts)
+                      if member.isdir():
+                          destination.mkdir(parents=True, exist_ok=True)
+                      else:
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          stream = archive.extractfile(member)
+                          if stream is None:
+                              raise SystemExit(f"unreadable package entry: {member.name}")
+                          destination.write_bytes(stream.read())
+              manifest_path = root / f"kumo-{os.environ['CORE_VERSION']}" / "Cargo.toml"
+              if not manifest_path.is_file():
+                  raise SystemExit("normalized core package manifest is missing")
+              manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+              dependency = manifest.get("dependencies", {}).get("kumo-derive")
+              if not isinstance(dependency, dict) or "path" in dependency or dependency.get("workspace") is True:
+                  raise SystemExit("normalized core package retains a local derive path or ambiguous dependency")
+              if dependency.get("version") != os.environ["DERIVE_REQUIREMENT"]:
+                  raise SystemExit("normalized core derive requirement differs from the reviewed source manifest")
+              if not requirement_matches(dependency["version"], os.environ["DERIVE_VERSION"]):
+                  raise SystemExit("normalized core derive requirement excludes the intended exact derive version")
+              if (os.environ["SHOULD_PUBLISH"] == "true"
+                      and os.environ["DERIVE_COMPATIBILITY_OK"] != "true"):
+                  raise SystemExit("normalized core requirement is outside the compatible derive line")
+              if os.environ["DERIVE_COMPATIBILITY_OK"] != "true":
+                  print("secret-free dry-run only: candidate is outside the compatible derive release line")
+              cargo_home = root / "isolated-cargo-home"
+              cargo_home.mkdir()
+              cargo_environment = os.environ.copy()
+              cargo_environment["CARGO_HOME"] = str(cargo_home)
+              metadata = json.loads(subprocess.check_output([
+                  "cargo", "metadata", "--manifest-path", str(manifest_path),
+                  "--features", "derive", "--format-version", "1"
+              ], text=True, cwd=manifest_path.parent, env=cargo_environment))
+              packages = metadata.get("packages", [])
+              roots = [pkg for pkg in packages if Path(pkg.get("manifest_path", "")).resolve() == manifest_path.resolve()]
+              if len(roots) != 1 or roots[0].get("name") != "kumo" or roots[0].get("version") != os.environ["CORE_VERSION"]:
+                  raise SystemExit("normalized package metadata has ambiguous core identity")
+              core = roots[0]
+              derive_deps = [dep for dep in core.get("dependencies", []) if dep.get("name") == "kumo-derive"]
+              requirement = dependency["version"]
+              metadata_requirement = derive_deps[0].get("req") if len(derive_deps) == 1 else None
+              expected_requirement = requirement if requirement.startswith("^") else "^" + requirement
+              if len(derive_deps) != 1 or metadata_requirement != expected_requirement:
+                  raise SystemExit("normalized package metadata has ambiguous derive requirement")
+              derive_packages = [pkg for pkg in packages if pkg.get("name") == "kumo-derive"]
+              if len(derive_packages) != 1:
+                  raise SystemExit("normalized package resolution selected zero or multiple derive packages")
+              selected = derive_packages[0]
+              if selected.get("version") != os.environ["DERIVE_VERSION"] or not str(selected.get("source", "")).startswith("registry+https://github.com/rust-lang/crates.io-index"):
+                  raise SystemExit("normalized core did not resolve the intended derive version from crates.io")
+              resolved = metadata.get("resolve") or {}
+              root_node = next((node for node in resolved.get("nodes", []) if node.get("id") == core.get("id")), None)
+              edges = [edge for edge in (root_node or {}).get("deps", []) if edge.get("pkg") == selected.get("id")]
+              if root_node is None or len(edges) != 1:
+                  raise SystemExit("normalized core dependency graph does not contain exactly one registry derive edge")
+              print(f"normalized core resolves kumo-derive@{selected['version']} from {selected['source']}")
+          PY
+
+      - name: Enforce publication eligibility after verification gates
+        id: eligibility
+        shell: bash
+        env:
+          SHOULD_PUBLISH: ${{ steps.candidate.outputs.should_publish }}
+          CANDIDATE_EXISTS: ${{ steps.candidate.outputs.candidate_exists }}
+          DERIVE_AVAILABLE: ${{ steps.candidate.outputs.derive_available }}
+          DERIVE_YANKED: ${{ steps.candidate.outputs.derive_yanked }}
+          DERIVE_COMPATIBILITY_OK: ${{ steps.candidate.outputs.derive_compatibility_ok }}
+          DERIVE_COMPATIBILITY_REASON: ${{ steps.candidate.outputs.derive_compatibility_reason }}
+        run: |
+          set -euo pipefail
+          if [[ "$SHOULD_PUBLISH" != "true" ]]; then
+            {
+              echo "## Secret-free publication dry-run"
+              echo "Preflight, workspace, package, and applicable normalized-package gates completed. No publication or GitHub Release was attempted."
+              echo "Candidate already exists: $CANDIDATE_EXISTS"
+              echo "Derive compatibility gate: $DERIVE_COMPATIBILITY_OK ($DERIVE_COMPATIBILITY_REASON)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-
-          if [[ -z "${version}" || "${version}" == "null" ]]; then
-            echo "Could not resolve version for crate: ${crate}" >&2
+          if [[ "$CANDIDATE_EXISTS" == "true" ]]; then
+            echo "Candidate version already exists; evidence gates ran, but publication is refused." >&2
             exit 1
           fi
+          if [[ "$DERIVE_AVAILABLE" == "false" || "$DERIVE_YANKED" == "true" ]]; then
+            echo "Required registry derive is unavailable or yanked." >&2
+            exit 1
+          fi
+          if [[ "$DERIVE_COMPATIBILITY_OK" != "true" ]]; then
+            echo "$DERIVE_COMPATIBILITY_REASON" >&2
+            exit 1
+          fi
+          echo "Prepublication package evidence is bound to the candidate SHA and lock digest; package verification is not repeated after approval." >> "$GITHUB_STEP_SUMMARY"
 
-          echo "crate=${crate}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+  publish:
+    name: Publish after protected approval
+    needs: preflight
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    # Configure required reviewers, exact allowed release refs, and no bypass in repository settings.
+    # Keep CARGO_REGISTRY_TOKEN_RELEASE only in this protected environment.
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+    outputs:
+      crate: ${{ needs.preflight.outputs.crate }}
+      version: ${{ needs.preflight.outputs.version }}
+      candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}
+      lock_sha256: ${{ needs.preflight.outputs.lock_sha256 }}
+      rustc_release: ${{ needs.preflight.outputs.rustc_release }}
+      toolchain_identity: ${{ needs.preflight.outputs.toolchain_identity }}
+      registry_verified: ${{ steps.registry.outputs.verified }}
+    steps:
+      - name: Check out the exact approved candidate commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Check crates.io version
-        id: crates_io
+      - name: Install the preflight Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.preflight.outputs.rustc_release }}
+
+      - name: Revalidate candidate, lock, toolchain, registry, and tag after approval
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          EXPECTED_LOCK_SHA256: ${{ needs.preflight.outputs.lock_sha256 }}
+          EXPECTED_TOOLCHAIN: ${{ needs.preflight.outputs.toolchain_identity }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DERIVE_VERSION: ${{ needs.preflight.outputs.derive_version }}
+          DERIVE_REQUIREMENT: ${{ needs.preflight.outputs.derive_requirement }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
 
-          crate="${{ steps.release.outputs.crate }}"
-          version="${{ steps.release.outputs.version }}"
-          url="https://crates.io/api/v1/crates/${crate}/${version}"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, new_url):
+                  return None
 
-          if curl --fail --silent --show-error \
-            --user-agent "wihlarkop/kumo publish workflow" \
-            "$url" > /dev/null; then
-            echo "${crate}@${version} already exists on crates.io; publish will be skipped."
-            echo "published=true" >> "$GITHUB_OUTPUT"
+          opener = urllib.request.build_opener(NoRedirect)
+
+          def fail(message):
+              raise SystemExit(message)
+
+          MIN_COMPATIBLE_DERIVE = (0, 2, 0)
+
+          def stable_version(value):
+              match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value)
+              if not match:
+                  fail(f"unsupported or ambiguous stable version: {value}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_floor(requirement):
+              match = re.fullmatch(r"\s*\^?\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", requirement)
+              if not match:
+                  fail(f"unsupported or ambiguous Cargo derive requirement: {requirement}")
+              return tuple(map(int, match.groups()))
+
+          def requirement_matches(requirement, version):
+              floor = requirement_floor(requirement)
+              candidate = stable_version(version)
+              if candidate < floor:
+                  return False
+              if floor[0] > 0:
+                  return candidate[0] == floor[0]
+              if floor[1] > 0:
+                  return candidate[:2] == floor[:2]
+              return candidate[:3] == floor[:3]
+
+          def verify_main_ancestry(candidate_sha):
+              if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+                  fail("candidate SHA is malformed during main ancestry verification")
+              repository = os.environ["GITHUB_REPOSITORY"]
+              try:
+                  main_ref = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+                  ))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not resolve actual main ref: {error}")
+              if not isinstance(main_ref, dict):
+                  fail("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit"
+                      or not isinstance(main_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  fail("Git ref API returned a malformed main commit identity")
+              try:
+                  comparison = json.loads(subprocess.check_output([
+                      "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+                  ], text=True))
+              except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+                  fail(f"could not compare candidate against resolved main SHA: {error}")
+              base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+              merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+              behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+              if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                      or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                      or comparison.get("status") not in ("ahead", "identical")
+                      or type(behind_by) is not int or behind_by != 0):
+                  fail("candidate is not reachable from the actual main ref")
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      fail(f"duplicate registry JSON field: {key}")
+                  result[key] = value
+              return result
+
+          def exact_version(name, version):
+              url = f"https://crates.io/api/v1/crates/{name}/{version}"
+              request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      if response.geturl() != url:
+                          fail(f"unexpected registry redirect: {url} -> {response.geturl()}")
+                      if response.status != 200:
+                          fail(f"unexpected HTTP {response.status} for {name}@{version}")
+                      body = response.read(2_000_001)
+                      if len(body) > 2_000_000:
+                          fail(f"oversized registry response for {name}@{version}")
+                      payload = json.loads(body, object_pairs_hook=unique_object)
+              except urllib.error.HTTPError as error:
+                  if error.code == 404 and error.geturl() == url:
+                      return None
+                  fail(f"unexpected HTTP {error.code} for {name}@{version}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  fail(f"registry transport failure for {name}@{version}: {error}")
+              except (ValueError, UnicodeError) as error:
+                  fail(f"malformed registry response for {name}@{version}: {error}")
+              if not isinstance(payload, dict) or not isinstance(payload.get("version"), dict):
+                  fail(f"malformed registry response for {name}@{version}")
+              record = payload["version"]
+              if record.get("crate") != name or record.get("num") != version or not isinstance(record.get("yanked"), bool):
+                  fail(f"registry identity mismatch for {name}@{version}")
+              return record
+
+          sha = os.environ["EXPECTED_SHA"]
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
+              fail("post-approval checkout differs from the approved candidate SHA")
+          verify_main_ancestry(sha)
+          if hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest() != os.environ["EXPECTED_LOCK_SHA256"]:
+              fail("post-approval Cargo.lock digest differs from preflight")
+          actual_toolchain = " | ".join([
+              subprocess.check_output(["rustc", "--version"], text=True).strip(),
+              subprocess.check_output(["rustc", "-Vv"], text=True).split("host: ", 1)[1].splitlines()[0],
+              subprocess.check_output(["rustc", "-Vv"], text=True).split("commit-hash: ", 1)[1].splitlines()[0],
+              subprocess.check_output(["cargo", "--version"], text=True).strip(),
+          ])
+          if actual_toolchain != os.environ["EXPECTED_TOOLCHAIN"]:
+              fail("post-approval toolchain identity differs from preflight")
+
+          root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          derive = tomllib.loads(Path("kumo-derive/Cargo.toml").read_text(encoding="utf-8"))
+          dependency = root.get("dependencies", {}).get("kumo-derive")
+          if not isinstance(dependency, dict) or dependency.get("version") != os.environ["DERIVE_REQUIREMENT"]:
+              fail("post-approval core derive requirement differs from preflight")
+          if "::kumo::__private" in Path("kumo-derive/src/lib.rs").read_text(encoding="utf-8"):
+              if (stable_version(derive["package"]["version"]) < MIN_COMPATIBLE_DERIVE
+                      or requirement_floor(dependency["version"]) < MIN_COMPATIBLE_DERIVE
+                      or not requirement_matches(dependency["version"], derive["package"]["version"])):
+                  fail("post-approval macro compatibility floor or core requirement is no longer satisfied")
+          candidate_name = "kumo" if os.environ["CRATE"] == "kumo" else "kumo-derive"
+          candidate_version = root["package"]["version"] if candidate_name == "kumo" else derive["package"]["version"]
+          if candidate_version != os.environ["VERSION"] or derive["package"]["version"] != os.environ["DERIVE_VERSION"]:
+              fail("post-approval manifest version differs from preflight")
+          prefix = "kumo-v" if candidate_name == "kumo" else "kumo-derive-v"
+          tag = prefix + candidate_version
+          expected_ref = "refs/tags/" + tag
+          if os.environ["EVENT_NAME"] not in {"push", "workflow_dispatch"} or os.environ["EVENT_REF"] != expected_ref:
+              fail("post-approval event ref no longer matches the exact candidate tag")
+          remote = subprocess.check_output(["git", "ls-remote", "origin", expected_ref, expected_ref + "^{}"], text=True)
+          records = [line.split() for line in remote.splitlines() if line.strip()]
+          direct = [row[0] for row in records if len(row) == 2 and row[1] == expected_ref]
+          peeled = [row[0] for row in records if len(row) == 2 and row[1] == expected_ref + "^{}"]
+          if len(direct) != 1 or len(peeled) != 1 or peeled[0] != sha:
+              fail("remote annotated release tag is missing, ambiguous, retargeted, or peels to another commit")
+
+          existing = exact_version(candidate_name, candidate_version)
+          if existing is not None:
+              fail(f"{candidate_name}@{candidate_version} now exists; refusing publication race/retry")
+          if candidate_name == "kumo":
+              registry_derive = exact_version("kumo-derive", os.environ["DERIVE_VERSION"])
+              if registry_derive is None or registry_derive["yanked"]:
+                  fail("required exact derive version is absent or yanked after approval")
+          PY
+
+      - name: Verify remote tag immediately before publication
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          candidate_sha = os.environ["CANDIDATE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+              raise SystemExit("candidate SHA is malformed during main ancestry verification")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          try:
+              main_ref = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+              ))
+              if not isinstance(main_ref, dict):
+                  raise SystemExit("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit" or not isinstance(main_sha, str)
+                      or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  raise SystemExit("Git ref API returned a malformed main commit identity")
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+              ], text=True))
+          except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+              raise SystemExit(f"could not verify candidate ancestry against main: {error}")
+          base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+          merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+          behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+          if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                  or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                  or comparison.get("status") not in ("ahead", "identical")
+                  or type(behind_by) is not int or behind_by != 0):
+              raise SystemExit("published candidate is no longer reachable from the actual main ref")
+          tag_ref = "refs/tags/" + os.environ["TAG"]
+          lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
+          direct = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref]
+          peeled = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref + "^{}"]
+          if len(direct) != 1 or len(peeled) != 1 or peeled[0] != os.environ["CANDIDATE_SHA"]:
+              raise SystemExit("remote release tag changed immediately before publication")
+          PY
+
+      - name: Publish candidate to crates.io
+        shell: bash
+        env:
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN_RELEASE }}
+        run: |
+          set -euo pipefail
+          publish_log="$(mktemp)"
+          if cargo publish -p "$CRATE" --locked >"$publish_log" 2>&1; then
+            cat "$publish_log"
+            exit 0
           else
-            echo "${crate}@${version} is not on crates.io yet."
-            echo "published=false" >> "$GITHUB_OUTPUT"
+            publish_status=$?
           fi
+          cat "$publish_log" >&2
+          PUBLISH_STATUS="$publish_status" python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result: raise ValueError(f"duplicate registry JSON field: {key}")
+                  result[key] = value
+              return result
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, new_url): return None
+          opener = urllib.request.build_opener(NoRedirect)
+          name, version = os.environ["CRATE"], os.environ["VERSION"]
+          url = f"https://crates.io/api/v1/crates/{name}/{version}"
+          request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+          try:
+              with opener.open(request, timeout=25) as response:
+                  if response.geturl() != url or response.status != 200:
+                      print(f"publication failed (status {os.environ['PUBLISH_STATUS']}); registry state is ambiguous")
+                  else:
+                      body = response.read(2_000_001)
+                      if len(body) > 2_000_000: raise ValueError("oversized registry response")
+                      payload = json.loads(body, object_pairs_hook=unique_object)
+                      record = payload["version"]
+                      if record.get("crate") == name and record.get("num") == version:
+                          print(f"publication failed (status {os.environ['PUBLISH_STATUS']}); exact version is now visible; human review required")
+                      else:
+                          print("publication failed; registry identity mismatch; human review required")
+          except urllib.error.HTTPError as error:
+              if error.code == 404 and error.geturl() == url:
+                  print(f"publication failed (status {os.environ['PUBLISH_STATUS']}); exact version remains absent")
+              else:
+                  print(f"publication failed (status {os.environ['PUBLISH_STATUS']}); registry returned unexpected HTTP {error.code}")
+          except Exception as error:
+              print(f"publication failed (status {os.environ['PUBLISH_STATUS']}); registry recheck failed: {error}")
+          PY
+          exit "$publish_status"
 
-      - name: Run tests before publishing
-        if: ${{ steps.crates_io.outputs.published != 'true' }}
-        run: cargo test --workspace
-
-      - name: Dry-run kumo-derive publish
-        if: ${{ steps.release.outputs.crate == 'kumo-derive' && steps.crates_io.outputs.published != 'true' }}
-        run: cargo publish -p kumo-derive --dry-run
-
-      - name: Dry-run kumo publish
-        if: ${{ steps.release.outputs.crate == 'kumo' && steps.crates_io.outputs.published != 'true' }}
-        run: cargo publish -p kumo --dry-run
-
-      - name: Publish kumo-derive to crates.io
-        if: ${{ steps.release.outputs.crate == 'kumo-derive' && steps.crates_io.outputs.published != 'true' && inputs.dry_run_only != true }}
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Verify exact published registry identity
+        id: registry
         shell: bash
-        run: |
-          set +e
-          output="$(cargo publish -p kumo-derive 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$output"
-
-          if [[ "$status" -eq 0 ]]; then
-            exit 0
-          fi
-
-          if printf '%s\n' "$output" | grep -q "already exists"; then
-            echo "kumo-derive@${{ steps.release.outputs.version }} already exists on crates.io; treating publish as success."
-            exit 0
-          fi
-
-          exit "$status"
-
-      - name: Publish kumo to crates.io
-        if: ${{ steps.release.outputs.crate == 'kumo' && steps.crates_io.outputs.published != 'true' && inputs.dry_run_only != true }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        shell: bash
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          set +e
-          output="$(cargo publish -p kumo 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$output"
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result: raise ValueError(f"duplicate registry JSON field: {key}")
+                  result[key] = value
+              return result
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, new_url): return None
+          opener = urllib.request.build_opener(NoRedirect)
+          name, version = os.environ["CRATE"], os.environ["VERSION"]
+          url = f"https://crates.io/api/v1/crates/{name}/{version}"
+          request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+          for attempt in range(30):
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      if response.geturl() != url:
+                          raise SystemExit("unexpected registry redirect after publication")
+                      if response.status != 200:
+                          raise SystemExit(f"unexpected registry HTTP {response.status}")
+                      body = response.read(2_000_001)
+                      if len(body) > 2_000_000:
+                          raise SystemExit("oversized registry response after publication")
+                      payload = json.loads(body, object_pairs_hook=unique_object)
+              except urllib.error.HTTPError as error:
+                  if error.code == 404 and error.geturl() == url and attempt < 29:
+                      time.sleep(10)
+                      continue
+                  raise SystemExit(f"registry did not verify exact published candidate: HTTP {error.code}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  raise SystemExit(f"registry transport failure after publication: {error}")
+              except (ValueError, UnicodeError) as error:
+                  raise SystemExit(f"malformed registry response after publication: {error}")
+              if not isinstance(payload, dict) or not isinstance(payload.get("version"), dict):
+                  raise SystemExit("malformed registry response after publication")
+              record = payload["version"]
+              if record.get("crate") != name or record.get("num") != version or record.get("yanked") is not False:
+                  raise SystemExit("published registry identity is mismatched or yanked")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("verified=true\n")
+              break
+          PY
 
-          if [[ "$status" -eq 0 ]]; then
-            exit 0
-          fi
+  github-release:
+    name: GitHub Release after tag publication
+    needs: [preflight, publish]
+    if: github.event_name == 'push' && needs.publish.outputs.registry_verified == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the exact published candidate commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-          if printf '%s\n' "$output" | grep -q "already exists"; then
-            echo "kumo@${{ steps.release.outputs.version }} already exists on crates.io; treating publish as success."
-            exit 0
-          fi
+      - name: Install the preflight Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.preflight.outputs.rustc_release }}
 
-          exit "$status"
+      - name: Revalidate candidate, toolchain, registry, and pushed tag
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          EXPECTED_LOCK_SHA256: ${{ needs.preflight.outputs.lock_sha256 }}
+          EXPECTED_TOOLCHAIN: ${{ needs.preflight.outputs.toolchain_identity }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, urllib.error, urllib.request
+          from pathlib import Path
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result: raise ValueError(f"duplicate registry JSON field: {key}")
+                  result[key] = value
+              return result
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, new_url): return None
+          opener = urllib.request.build_opener(NoRedirect)
+          sha = os.environ["EXPECTED_SHA"]
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
+              raise SystemExit("release checkout differs from published candidate")
+          if hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest() != os.environ["EXPECTED_LOCK_SHA256"]:
+              raise SystemExit("release Cargo.lock digest differs from preflight")
+          identity = " | ".join([
+              subprocess.check_output(["rustc", "--version"], text=True).strip(),
+              subprocess.check_output(["rustc", "-Vv"], text=True).split("host: ", 1)[1].splitlines()[0],
+              subprocess.check_output(["rustc", "-Vv"], text=True).split("commit-hash: ", 1)[1].splitlines()[0],
+              subprocess.check_output(["cargo", "--version"], text=True).strip(),
+          ])
+          if identity != os.environ["EXPECTED_TOOLCHAIN"]:
+              raise SystemExit("release toolchain identity differs from preflight")
+          tag = ("kumo-v" if os.environ["CRATE"] == "kumo" else "kumo-derive-v") + os.environ["VERSION"]
+          tag_ref = "refs/tags/" + tag
+          remote = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True)
+          rows = [line.split() for line in remote.splitlines() if line.strip()]
+          direct = [row[0] for row in rows if len(row) == 2 and row[1] == tag_ref]
+          peeled = [row[0] for row in rows if len(row) == 2 and row[1] == tag_ref + "^{}"]
+          if len(direct) != 1 or len(peeled) != 1 or peeled[0] != sha:
+              raise SystemExit("remote tag was deleted, retargeted, or does not peel to the approved candidate")
+          name, version = os.environ["CRATE"], os.environ["VERSION"]
+          url = f"https://crates.io/api/v1/crates/{name}/{version}"
+          request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+          try:
+              with opener.open(request, timeout=25) as response:
+                  if response.geturl() != url or response.status != 200:
+                      raise SystemExit("unexpected registry redirect/status before release creation")
+                  body = response.read(2_000_001)
+                  if len(body) > 2_000_000:
+                      raise SystemExit("oversized registry response before release creation")
+                  payload = json.loads(body, object_pairs_hook=unique_object)
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"registry returned HTTP {error.code} before release creation")
+          except (urllib.error.URLError, TimeoutError, OSError) as error:
+              raise SystemExit(f"registry transport failure before release creation: {error}")
+          except (ValueError, UnicodeError) as error:
+              raise SystemExit(f"malformed registry response before release creation: {error}")
+          if not isinstance(payload, dict) or not isinstance(payload.get("version"), dict):
+              raise SystemExit("ambiguous registry metadata before release creation")
+          record = payload["version"]
+          if record.get("crate") != name or record.get("num") != version or record.get("yanked") is not False:
+              raise SystemExit("registry identity is not the expected non-yanked release")
+          PY
+
+      - name: Verify remote tag immediately before GitHub Release creation
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          candidate_sha = os.environ["CANDIDATE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+              raise SystemExit("candidate SHA is malformed during main ancestry verification")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          try:
+              main_ref = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repository}/git/ref/heads/main"], text=True
+              ))
+              if not isinstance(main_ref, dict):
+                  raise SystemExit("Git ref API returned a malformed main ref")
+              main_object = main_ref.get("object")
+              main_sha = main_object.get("sha") if isinstance(main_object, dict) else None
+              if (main_ref.get("ref") != "refs/heads/main" or not isinstance(main_object, dict)
+                      or main_object.get("type") != "commit" or not isinstance(main_sha, str)
+                      or not re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+                  raise SystemExit("Git ref API returned a malformed main commit identity")
+              comparison = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/{repository}/compare/{candidate_sha}...{main_sha}"
+              ], text=True))
+          except (subprocess.CalledProcessError, ValueError, UnicodeError) as error:
+              raise SystemExit(f"could not verify candidate ancestry against main: {error}")
+          base_commit = comparison.get("base_commit") if isinstance(comparison, dict) else None
+          merge_base_commit = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+          behind_by = comparison.get("behind_by") if isinstance(comparison, dict) else None
+          if (not isinstance(base_commit, dict) or base_commit.get("sha") != candidate_sha
+                  or not isinstance(merge_base_commit, dict) or merge_base_commit.get("sha") != candidate_sha
+                  or comparison.get("status") not in ("ahead", "identical")
+                  or type(behind_by) is not int or behind_by != 0):
+              raise SystemExit("published candidate is no longer reachable from the actual main ref")
+          tag_ref = "refs/tags/" + os.environ["TAG"]
+          lines = subprocess.check_output(["git", "ls-remote", "origin", tag_ref, tag_ref + "^{}"], text=True).splitlines()
+          direct = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref]
+          peeled = [line.split()[0] for line in lines if len(line.split()) == 2 and line.split()[1] == tag_ref + "^{}"]
+          if len(direct) != 1 or len(peeled) != 1 or peeled[0] != os.environ["CANDIDATE_SHA"]:
+              raise SystemExit("remote release tag changed immediately before GitHub Release creation")
+          PY
 
       - name: Create GitHub Release
-        if: ${{ github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-
-          tag="${GITHUB_REF_NAME}"
-          crate="${{ steps.release.outputs.crate }}"
-          version="${{ steps.release.outputs.version }}"
-          title="${crate} v${version}"
-
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "GitHub Release ${tag} already exists; skipping creation."
-            exit 0
-          fi
-
+          case "$CRATE" in
+            kumo) tag="kumo-v$VERSION" ;;
+            kumo-derive) tag="kumo-derive-v$VERSION" ;;
+            *) echo "unsupported crate: $CRATE" >&2; exit 1 ;;
+          esac
           args=(
             "$tag"
             --repo "$GITHUB_REPOSITORY"
-            --title "$title"
+            --title "$CRATE v$VERSION"
             --generate-notes
             --verify-tag
           )
-
-          if [[ "$crate" == "kumo" ]]; then
+          if [[ "$CRATE" == "kumo" ]]; then
             args+=(--latest)
           else
             args+=(--latest=false)
           fi
-
           gh release create "${args[@]}"
