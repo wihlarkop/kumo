@@ -500,17 +500,25 @@ struct RedisLeaseValue {
 /// - **ACL permissions:** Credentials must permit `EVALSHA`, `SCRIPT LOAD`
 ///   (on script-cache miss), `TYPE`, `SISMEMBER`, `ZADD`, `ZREM`, and `SADD`
 ///   (plus lease/queue commands) on all frontier keys; denying `ZREM` while
-///   allowing `ZADD` produces partial writes on `SADD` failure.
+///   allowing `ZADD` produces partial writes on `SADD` failure. Existing
+///   `EVAL`-only ACLs are not compatible without granting `EVALSHA` and
+///   `SCRIPT LOAD` (pending explicit owner approval for the `0.6.0` boundary).
 /// - **Script caching (`EVALSHA`):** Scripts are hashed once per process with
 ///   [`redis::Script`] (`LazyLock`) and invoked via `EVALSHA`. Only an explicit
 ///   server `NOSCRIPT` rejection triggers `SCRIPT LOAD` followed by a single
-///   `EVALSHA` retry; ambiguous I/O, timeout, connection drop, or other server
-///   errors never trigger a second execution. Concurrent cold-cache callers may
-///   issue idempotent `SCRIPT LOAD` commands. If Redis evicts scripts, flushes
-///   its script cache (`SCRIPT FLUSH`), restarts, or fails over to a replica
-///   without preloaded scripts, the next `EVALSHA` recovers via `NOSCRIPT`;
-///   multi-node proxies that do not share or broadcast script loads across
-///   shards may still return a second `NOSCRIPT`, which fails closed.
+///   `EVALSHA` retry; ambiguous I/O, timeout, connection drop, `NOPERM`, or
+///   other non-`NOSCRIPT` server errors never trigger a retry or `EVAL` fallback.
+///   Because `SCRIPT LOAD` only registers script source without executing it,
+///   any `SCRIPT LOAD` failure (I/O, timeout, parse, unexpected response, or
+///   server error) leaves script-cache population status unknown while
+///   confirming frontier keys were not mutated (`ConfirmedPreMutation`), and
+///   still invalidates the connection generation on transport/unrecoverable
+///   errors. Concurrent cold-cache callers may issue idempotent `SCRIPT LOAD`
+///   commands. If Redis evicts scripts, flushes its script cache
+///   (`SCRIPT FLUSH`), restarts, or fails over to a replica without preloaded
+///   scripts, the next `EVALSHA` recovers via `NOSCRIPT`; multi-node proxies
+///   that do not share or broadcast script loads across shards may still return
+///   a second `NOSCRIPT`, which fails closed.
 /// - **Mixed legacy workers:** Existing persisted Redis records remain
 ///   readable without schema migration, but legacy workers without `worker_id`
 ///   or atomic enqueue remain subject to ID collisions and split-write races
@@ -1228,7 +1236,17 @@ impl Frontier for RedisFrontier {
             }
             Err(ScriptExecError::ScriptLoad(err)) => {
                 self.connections.handle_error(generation, &err);
-                self.log_redis_write_error("push_request_script_load", &queued, &err, false);
+                let detail = format!(
+                    "SCRIPT LOAD failed after confirmed NOSCRIPT (script cache population status unknown; frontier keys not mutated): {err}"
+                );
+                self.log_write_failure(
+                    "push_request_script_load",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    err.category(),
+                    err.code().unwrap_or("none"),
+                    &detail,
+                );
                 false
             }
         }
