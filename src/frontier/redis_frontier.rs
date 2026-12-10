@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        RwLock,
+        LazyLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -252,6 +252,82 @@ redis.call('ZREM', KEYS[1], member)
 return member
 "#;
 
+// Pre-compute and cache SHA1 script handles once per process so steady-state
+// calls send `EVALSHA` digests rather than full Lua source bodies.
+static ENQUEUE_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ENQUEUE_SCRIPT));
+static LEASE_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(LEASE_SCRIPT));
+static ACK_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ACK_SCRIPT));
+static RELEASE_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RELEASE_SCRIPT));
+static DEAD_LETTER_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(DEAD_LETTER_SCRIPT));
+static RECLAIM_LEASES_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RECLAIM_LEASES_SCRIPT));
+static PROMOTE_DELAYED_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(PROMOTE_DELAYED_SCRIPT));
+static MIGRATE_LEGACY_QUEUE_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(MIGRATE_LEGACY_QUEUE_SCRIPT));
+static POP_READY_SCRIPT_CACHED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(POP_READY_SCRIPT));
+
+enum ScriptExecError {
+    /// Failure returned by `EVALSHA` (either the initial call or the single
+    /// call after `SCRIPT LOAD`).
+    EvalSha(redis::RedisError),
+    /// Failure returned by `SCRIPT LOAD` after a confirmed `NOSCRIPT` reply;
+    /// the script body never executed on Redis.
+    ScriptLoad(redis::RedisError),
+}
+
+impl ScriptExecError {
+    fn into_redis_error(self) -> redis::RedisError {
+        match self {
+            Self::EvalSha(err) | Self::ScriptLoad(err) => err,
+        }
+    }
+}
+
+fn is_noscript_error(err: &redis::RedisError) -> bool {
+    err.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
+/// Execute a cached Lua script via `EVALSHA`, loading it once via `SCRIPT LOAD`
+/// only when Redis explicitly rejects the digest with `NOSCRIPT`.
+///
+/// Transport/I/O, timeout, dropped-connection, parse, and non-`NOSCRIPT` server
+/// errors are returned immediately without retrying.
+async fn eval_cached_script<T: redis::FromRedisValue>(
+    script: &redis::Script,
+    conn: &mut redis::aio::MultiplexedConnection,
+    keys: &[&str],
+    configure_args: impl FnOnce(&mut redis::Cmd),
+) -> Result<T, ScriptExecError> {
+    let mut eval_cmd = redis::cmd("EVALSHA");
+    eval_cmd.arg(script.get_hash()).arg(keys.len());
+    for key in keys {
+        eval_cmd.arg(*key);
+    }
+    configure_args(&mut eval_cmd);
+
+    match eval_cmd.query_async(conn).await {
+        Ok(val) => Ok(val),
+        Err(err) if is_noscript_error(&err) => {
+            script
+                .load_async(conn)
+                .await
+                .map_err(ScriptExecError::ScriptLoad)?;
+            eval_cmd
+                .query_async(conn)
+                .await
+                .map_err(ScriptExecError::EvalSha)
+        }
+        Err(err) => Err(ScriptExecError::EvalSha(err)),
+    }
+}
+
 fn system_time_to_ms(time: SystemTime) -> Option<u64> {
     let duration = time.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(duration.as_millis()).ok()
@@ -421,10 +497,28 @@ struct RedisLeaseValue {
 ///   `ZADD ... NX` and Lua scripting). In Redis Cluster deployments, `seen_key`
 ///   and `queue_key` (with its derived keys) must share a hash slot (for
 ///   example via a common `{tag}`).
-/// - **ACL permissions:** Credentials must permit `EVAL`, `TYPE`, `SISMEMBER`,
-///   `ZADD`, `ZREM`, and `SADD` (plus lease/queue commands) on all frontier keys;
-///   denying `ZREM` while allowing `ZADD` produces partial writes on `SADD`
-///   failure.
+/// - **ACL permissions:** Credentials must permit `EVALSHA`, `SCRIPT LOAD`
+///   (on script-cache miss), `TYPE`, `SISMEMBER`, `ZADD`, `ZREM`, and `SADD`
+///   (plus lease/queue commands) on all frontier keys; denying `ZREM` while
+///   allowing `ZADD` produces partial writes on `SADD` failure. Existing
+///   `EVAL`-only ACLs are not compatible without granting `EVALSHA` and
+///   `SCRIPT LOAD` (pending explicit owner approval for the `0.6.0` boundary).
+/// - **Script caching (`EVALSHA`):** Scripts are hashed once per process with
+///   [`redis::Script`] (`LazyLock`) and invoked via `EVALSHA`. Only an explicit
+///   server `NOSCRIPT` rejection triggers `SCRIPT LOAD` followed by a single
+///   `EVALSHA` retry; ambiguous I/O, timeout, connection drop, `NOPERM`, or
+///   other non-`NOSCRIPT` server errors never trigger a retry or `EVAL` fallback.
+///   Because `SCRIPT LOAD` only registers script source without executing it,
+///   any `SCRIPT LOAD` failure (I/O, timeout, parse, unexpected response, or
+///   server error) leaves script-cache population status unknown while
+///   confirming frontier keys were not mutated (`ConfirmedPreMutation`), and
+///   still invalidates the connection generation on transport/unrecoverable
+///   errors. Concurrent cold-cache callers may issue idempotent `SCRIPT LOAD`
+///   commands. If Redis evicts scripts, flushes its script cache
+///   (`SCRIPT FLUSH`), restarts, or fails over to a replica without preloaded
+///   scripts, the next `EVALSHA` recovers via `NOSCRIPT`; multi-node proxies
+///   that do not share or broadcast script loads across shards may still return
+///   a second `NOSCRIPT`, which fails closed.
 /// - **Mixed legacy workers:** Existing persisted Redis records remain
 ///   readable without schema migration, but legacy workers without `worker_id`
 ///   or atomic enqueue remain subject to ID collisions and split-write races
@@ -826,34 +920,36 @@ impl RedisFrontier {
 
     async fn reclaim_expired_leases(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(RECLAIM_LEASES_SCRIPT)
-            .arg(3)
-            .arg(&self.leases_key)
-            .arg(&self.lease_deadlines_key)
-            .arg(&self.ready_key)
-            .arg(now_ms())
-            .arg(REDIS_BATCH_LIMIT)
-            .arg(self.next_id("ready-reclaim"))
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis reclaim leases", e))
+        eval_cached_script::<i64>(
+            &RECLAIM_LEASES_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.leases_key, &self.lease_deadlines_key, &self.ready_key],
+            |cmd| {
+                cmd.arg(now_ms())
+                    .arg(REDIS_BATCH_LIMIT)
+                    .arg(self.next_id("ready-reclaim"));
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| self.map_redis_error(generation, "redis reclaim leases", e.into_redis_error()))
     }
 
     async fn promote_due_delayed(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(PROMOTE_DELAYED_SCRIPT)
-            .arg(2)
-            .arg(&self.delayed_key)
-            .arg(&self.ready_key)
-            .arg(now_ms())
-            .arg(REDIS_BATCH_LIMIT)
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis promote delayed", e))
+        eval_cached_script::<i64>(
+            &PROMOTE_DELAYED_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.delayed_key, &self.ready_key],
+            |cmd| {
+                cmd.arg(now_ms()).arg(REDIS_BATCH_LIMIT);
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            self.map_redis_error(generation, "redis promote delayed", e.into_redis_error())
+        })
     }
 
     async fn prepare_ready_queue(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
@@ -864,17 +960,23 @@ impl RedisFrontier {
 
     async fn migrate_legacy_queue(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(MIGRATE_LEGACY_QUEUE_SCRIPT)
-            .arg(2)
-            .arg(&self.queue_key)
-            .arg(&self.ready_key)
-            .arg(REDIS_BATCH_LIMIT)
-            .arg(self.next_id("ready-legacy"))
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis migrate legacy queue", e))
+        eval_cached_script::<i64>(
+            &MIGRATE_LEGACY_QUEUE_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.queue_key, &self.ready_key],
+            |cmd| {
+                cmd.arg(REDIS_BATCH_LIMIT).arg(self.next_id("ready-legacy"));
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            self.map_redis_error(
+                generation,
+                "redis migrate legacy queue",
+                e.into_redis_error(),
+            )
+        })
     }
 
     async fn lease_payload(
@@ -1053,17 +1155,18 @@ impl Frontier for RedisFrontier {
         // rejections, ambiguous network failures, and partial writes all
         // return `false`; never return `true` unless Redis explicitly confirms
         // `"ENQUEUED"`.
-        let result: redis::RedisResult<(String, String)> = redis::cmd("EVAL")
-            .arg(ENQUEUE_SCRIPT)
-            .arg(2)
-            .arg(&self.seen_key)
-            .arg(&self.ready_key)
-            .arg(if dont_filter { "1" } else { "0" })
-            .arg(dedup_key)
-            .arg(score)
-            .arg(member)
-            .query_async(leased.conn_mut())
-            .await;
+        let result: Result<(String, String), ScriptExecError> = eval_cached_script(
+            &ENQUEUE_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.seen_key, &self.ready_key],
+            |cmd| {
+                cmd.arg(if dont_filter { "1" } else { "0" })
+                    .arg(dedup_key)
+                    .arg(score)
+                    .arg(member);
+            },
+        )
+        .await;
 
         match result {
             Ok((status, detail)) => match status.as_str() {
@@ -1126,9 +1229,24 @@ impl Frontier for RedisFrontier {
                     false
                 }
             },
-            Err(err) => {
+            Err(ScriptExecError::EvalSha(err)) => {
                 self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request", &queued, &err, true);
+                false
+            }
+            Err(ScriptExecError::ScriptLoad(err)) => {
+                self.connections.handle_error(generation, &err);
+                let detail = format!(
+                    "SCRIPT LOAD failed after confirmed NOSCRIPT (script cache population status unknown; frontier keys not mutated): {err}"
+                );
+                self.log_write_failure(
+                    "push_request_script_load",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    err.category(),
+                    err.code().unwrap_or("none"),
+                    &detail,
+                );
                 false
             }
         }
@@ -1229,12 +1347,14 @@ impl Frontier for RedisFrontier {
         let generation = leased.generation();
         let member: Option<String> = self.opt_redis(
             generation,
-            redis::cmd("EVAL")
-                .arg(POP_READY_SCRIPT)
-                .arg(1)
-                .arg(&self.ready_key)
-                .query_async(leased.conn_mut())
-                .await,
+            eval_cached_script(
+                &POP_READY_SCRIPT_CACHED,
+                leased.conn_mut(),
+                &[&self.ready_key],
+                |_| {},
+            )
+            .await
+            .map_err(ScriptExecError::into_redis_error),
         )?;
         Self::request_from_ready_member(&member?)
     }
@@ -1249,17 +1369,21 @@ impl Frontier for RedisFrontier {
         let generation = leased.generation();
         let result: Option<(String, u32)> = self.opt_redis(
             generation,
-            redis::cmd("EVAL")
-                .arg(LEASE_SCRIPT)
-                .arg(4)
-                .arg(&self.ready_key)
-                .arg(&self.leases_key)
-                .arg(&self.lease_deadlines_key)
-                .arg(&self.delivery_counts_key)
-                .arg(id.as_str())
-                .arg(expires_at_ms)
-                .query_async(leased.conn_mut())
-                .await,
+            eval_cached_script(
+                &LEASE_SCRIPT_CACHED,
+                leased.conn_mut(),
+                &[
+                    &self.ready_key,
+                    &self.leases_key,
+                    &self.lease_deadlines_key,
+                    &self.delivery_counts_key,
+                ],
+                |cmd| {
+                    cmd.arg(id.as_str()).arg(expires_at_ms);
+                },
+            )
+            .await
+            .map_err(ScriptExecError::into_redis_error),
         )?;
 
         let (raw, delivery_count) = result?;
@@ -1275,17 +1399,21 @@ impl Frontier for RedisFrontier {
     async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
         let mut leased = self.conn().await?;
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(ACK_SCRIPT)
-            .arg(3)
-            .arg(&self.leases_key)
-            .arg(&self.lease_deadlines_key)
-            .arg(&self.delivery_counts_key)
-            .arg(lease_id.as_str())
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis ack lease", e))
+        eval_cached_script::<i64>(
+            &ACK_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[
+                &self.leases_key,
+                &self.lease_deadlines_key,
+                &self.delivery_counts_key,
+            ],
+            |cmd| {
+                cmd.arg(lease_id.as_str());
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| self.map_redis_error(generation, "redis ack lease", e.into_redis_error()))
     }
 
     async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
@@ -1303,19 +1431,19 @@ impl Frontier for RedisFrontier {
             return Ok(());
         };
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(RELEASE_SCRIPT)
-            .arg(3)
-            .arg(&self.leases_key)
-            .arg(&self.lease_deadlines_key)
-            .arg(&self.ready_key)
-            .arg(lease_id.as_str())
-            .arg(Self::priority_score(&lease.1))
-            .arg(member)
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis release lease", e))
+        eval_cached_script::<i64>(
+            &RELEASE_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.leases_key, &self.lease_deadlines_key, &self.ready_key],
+            |cmd| {
+                cmd.arg(lease_id.as_str())
+                    .arg(Self::priority_score(&lease.1))
+                    .arg(member);
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| self.map_redis_error(generation, "redis release lease", e.into_redis_error()))
     }
 
     async fn dead_letter(
@@ -1325,20 +1453,24 @@ impl Frontier for RedisFrontier {
     ) -> Result<(), KumoError> {
         let mut leased = self.conn().await?;
         let generation = leased.generation();
-        redis::cmd("EVAL")
-            .arg(DEAD_LETTER_SCRIPT)
-            .arg(4)
-            .arg(&self.leases_key)
-            .arg(&self.lease_deadlines_key)
-            .arg(&self.dead_letters_key)
-            .arg(&self.delivery_counts_key)
-            .arg(lease_id.as_str())
-            .arg(reason.as_str())
-            .arg(now_ms())
-            .query_async::<i64>(leased.conn_mut())
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_redis_error(generation, "redis dead letter", e))
+        eval_cached_script::<i64>(
+            &DEAD_LETTER_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[
+                &self.leases_key,
+                &self.lease_deadlines_key,
+                &self.dead_letters_key,
+                &self.delivery_counts_key,
+            ],
+            |cmd| {
+                cmd.arg(lease_id.as_str())
+                    .arg(reason.as_str())
+                    .arg(now_ms());
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| self.map_redis_error(generation, "redis dead letter", e.into_redis_error()))
     }
 
     fn supports_leases(&self) -> bool {
