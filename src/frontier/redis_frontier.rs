@@ -882,13 +882,41 @@ impl RedisFrontier {
         }
     }
 
+    fn trusted_redis_code(err: &redis::RedisError) -> &'static str {
+        match err.kind() {
+            redis::ErrorKind::Server(_) | redis::ErrorKind::Extension => match err.code() {
+                Some("ERR") => "ERR",
+                Some("EXECABORT") => "EXECABORT",
+                Some("LOADING") => "LOADING",
+                Some("NOSCRIPT") => "NOSCRIPT",
+                Some("MOVED") => "MOVED",
+                Some("ASK") => "ASK",
+                Some("TRYAGAIN") => "TRYAGAIN",
+                Some("CLUSTERDOWN") => "CLUSTERDOWN",
+                Some("CROSSSLOT") => "CROSSSLOT",
+                Some("MASTERDOWN") => "MASTERDOWN",
+                Some("READONLY") => "READONLY",
+                Some("NOTBUSY") => "NOTBUSY",
+                Some("WRONGTYPE") => "WRONGTYPE",
+                Some("NOPERM") => "NOPERM",
+                Some("NOAUTH") => "NOAUTH",
+                Some("WRONGPASS") => "WRONGPASS",
+                Some("OOM") => "OOM",
+                Some("BUSY") => "BUSY",
+                Some(_) => "UNKNOWN_EXTENSION",
+                None => "none",
+            },
+            _ => "none",
+        }
+    }
+
     fn sanitized_redis_error(
-        context: &'static str,
+        context: &str,
         err: &redis::RedisError,
         outcome: Option<EnqueueFailureClass>,
     ) -> KumoError {
         let category = err.category();
-        let code = err.code().unwrap_or("none");
+        let code = Self::trusted_redis_code(err);
         let msg = match outcome {
             Some(outcome) => format!(
                 "{context} failed (outcome={}, category={category}, code={code})",
@@ -900,21 +928,16 @@ impl RedisFrontier {
     }
 
     fn sanitize_store_error(err: &KumoError) -> KumoError {
-        let msg = match err {
+        match err {
             KumoError::Store { context, source } => {
                 if let Some(redis_err) = source.downcast_ref::<redis::RedisError>() {
-                    format!(
-                        "{context} failed (category={}, code={})",
-                        redis_err.category(),
-                        redis_err.code().unwrap_or("none")
-                    )
+                    Self::sanitized_redis_error(context, redis_err, None)
                 } else {
-                    format!("{context} failed")
+                    KumoError::store_msg(format!("{context} failed"))
                 }
             }
-            _ => "redis frontier operation failed".to_string(),
-        };
-        KumoError::store_msg(msg)
+            _ => KumoError::store_msg("redis frontier operation failed"),
+        }
     }
 
     fn map_redis_error(
