@@ -117,26 +117,57 @@ impl CrawlScheduler {
     }
 
     pub async fn flush(&self) -> Result<(), crate::error::KumoError> {
-        self.frontier.flush().await
+        self.frontier.flush().await?;
+        self.frontier.check_health().await
+    }
+
+    pub(crate) async fn try_is_empty(&self) -> Result<bool, crate::error::KumoError> {
+        let empty = self.frontier.is_empty().await;
+        self.frontier.check_health().await?;
+        Ok(empty)
+    }
+
+    pub(crate) async fn check_health(&self) -> Result<(), crate::error::KumoError> {
+        self.frontier.check_health().await
     }
 
     pub async fn try_next_ready(&self) -> Option<FrontierRequest> {
         match self.poll_next().await {
-            SchedulerPoll::Ready(scheduled) => Some(scheduled.into_request()),
-            SchedulerPoll::Pending(_) | SchedulerPoll::Empty => None,
+            Ok(SchedulerPoll::Ready(scheduled)) => Some(scheduled.into_request()),
+            Ok(SchedulerPoll::Pending(_) | SchedulerPoll::Empty) => None,
+            Err(err) => {
+                tracing::error!(
+                    target: crate::logging::target::CRAWL,
+                    event = "scheduler.poll_failed",
+                    error = %err,
+                    error_kind = err.kind().as_str(),
+                    "scheduler poll failed in try_next_ready"
+                );
+                None
+            }
         }
     }
 
-    pub(crate) async fn poll_ready(&self) -> SchedulerPoll {
+    pub(crate) async fn poll_ready(&self) -> Result<SchedulerPoll, crate::error::KumoError> {
         self.poll_next().await
     }
 
     pub async fn next_ready(&self) -> Option<FrontierRequest> {
         loop {
             match self.poll_next().await {
-                SchedulerPoll::Ready(scheduled) => return Some(scheduled.into_request()),
-                SchedulerPoll::Pending(wait) => tokio::time::sleep(wait).await,
-                SchedulerPoll::Empty => return None,
+                Ok(SchedulerPoll::Ready(scheduled)) => return Some(scheduled.into_request()),
+                Ok(SchedulerPoll::Pending(wait)) => tokio::time::sleep(wait).await,
+                Ok(SchedulerPoll::Empty) => return None,
+                Err(err) => {
+                    tracing::error!(
+                        target: crate::logging::target::CRAWL,
+                        event = "scheduler.poll_failed",
+                        error = %err,
+                        error_kind = err.kind().as_str(),
+                        "scheduler poll failed in next_ready"
+                    );
+                    return None;
+                }
             }
         }
     }
@@ -212,28 +243,55 @@ impl CrawlScheduler {
         state.robots_delay = Some(delay);
     }
 
-    async fn poll_next(&self) -> SchedulerPoll {
+    async fn poll_next(&self) -> Result<SchedulerPoll, crate::error::KumoError> {
+        self.frontier.check_health().await?;
+
         let queued_len = self.frontier.len().await;
+        self.frontier.check_health().await?;
+
         if queued_len == 0 {
-            return self
-                .frontier
-                .next_ready_delay()
-                .await
-                .map_or(SchedulerPoll::Empty, SchedulerPoll::Pending);
-        };
+            let delay = self.frontier.next_ready_delay().await;
+            self.frontier.check_health().await?;
+            return Ok(delay.map_or(SchedulerPoll::Empty, SchedulerPoll::Pending));
+        }
 
         let mut deferred = Vec::new();
         let mut shortest_wait: Option<Duration> = None;
 
         for _ in 0..queued_len {
-            let Some(scheduled) = self.next_candidate().await else {
-                break;
+            let scheduled = match self.next_candidate().await {
+                Ok(Some(scheduled)) => scheduled,
+                Ok(None) => break,
+                Err(primary_err) => {
+                    if let Err(cleanup_err) = self.requeue_deferred(deferred).await {
+                        tracing::warn!(
+                            target: crate::logging::target::CRAWL,
+                            event = "scheduler.requeue_deferred_failed",
+                            error = %cleanup_err,
+                            error_kind = cleanup_err.kind().as_str(),
+                            "failed to return deferred candidates after frontier candidate error"
+                        );
+                    }
+                    return Err(primary_err);
+                }
             };
 
             match self.classify_candidate(&scheduled.queued).await {
                 CandidateState::Ready => {
-                    self.requeue_deferred(deferred).await;
-                    return SchedulerPoll::Ready(Box::new(scheduled));
+                    if let Err(primary_err) = self.requeue_deferred(deferred).await {
+                        self.rollback_domain_in_flight(&scheduled.queued).await;
+                        if let Err(cleanup_err) = self.requeue_candidate(scheduled).await {
+                            tracing::warn!(
+                                target: crate::logging::target::CRAWL,
+                                event = "scheduler.ready_candidate_cleanup_failed",
+                                error = %cleanup_err,
+                                error_kind = cleanup_err.kind().as_str(),
+                                "failed to return ready candidate after deferred requeue error"
+                            );
+                        }
+                        return Err(primary_err);
+                    }
+                    return Ok(SchedulerPoll::Ready(Box::new(scheduled)));
                 }
                 CandidateState::Pending(wait) => {
                     shortest_wait = Some(shortest_wait.map_or(wait, |current| current.min(wait)));
@@ -242,42 +300,102 @@ impl CrawlScheduler {
             }
         }
 
-        self.requeue_deferred(deferred).await;
+        self.requeue_deferred(deferred).await?;
 
         if let Some(wait) = shortest_wait {
-            SchedulerPoll::Pending(wait)
+            Ok(SchedulerPoll::Pending(wait))
         } else {
-            self.frontier
-                .next_ready_delay()
-                .await
-                .map_or(SchedulerPoll::Empty, SchedulerPoll::Pending)
+            let delay = self.frontier.next_ready_delay().await;
+            self.frontier.check_health().await?;
+            Ok(delay.map_or(SchedulerPoll::Empty, SchedulerPoll::Pending))
         }
     }
 
-    async fn next_candidate(&self) -> Option<ScheduledRequest> {
+    async fn next_candidate(&self) -> Result<Option<ScheduledRequest>, crate::error::KumoError> {
         if self.frontier.supports_leases() {
-            self.frontier
-                .lease_request(Duration::from_secs(300))
-                .await
-                .map(|lease| {
-                    let lease_id = lease.id().clone();
-                    ScheduledRequest::new(lease.into_request(), Some(lease_id))
-                })
+            let Some(lease) = self
+                .frontier
+                .try_lease_request(Duration::from_secs(300))
+                .await?
+            else {
+                return Ok(None);
+            };
+            let lease_id = lease.id().clone();
+            let scheduled = ScheduledRequest::new(lease.into_request(), Some(lease_id));
+            if let Err(err) = self.frontier.check_health().await {
+                if let Err(cleanup_err) = self.release(&scheduled).await {
+                    tracing::warn!(
+                        target: crate::logging::target::CRAWL,
+                        event = "scheduler.late_health_release_failed",
+                        error = %cleanup_err,
+                        error_kind = cleanup_err.kind().as_str(),
+                        "failed to release leased candidate after health failure"
+                    );
+                }
+                return Err(err);
+            }
+            Ok(Some(scheduled))
         } else {
-            self.frontier
-                .pop_request()
-                .await
-                .map(|queued| ScheduledRequest::new(queued, None))
+            let Some(queued) = self.frontier.pop_request().await else {
+                self.frontier.check_health().await?;
+                return Ok(None);
+            };
+            if let Err(err) = self.frontier.check_health().await {
+                self.frontier.push_request_force(queued).await;
+                return Err(err);
+            }
+            Ok(Some(ScheduledRequest::new(queued, None)))
         }
     }
 
-    async fn requeue_deferred(&self, deferred: Vec<ScheduledRequest>) {
+    async fn rollback_domain_in_flight(&self, queued: &FrontierRequest) {
+        let Some(domain) = queued.request().domain_key() else {
+            return;
+        };
+
+        let mut domains = self.domains.lock().await;
+        if let Some(state) = domains.get_mut(domain) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
+
+    async fn requeue_candidate(
+        &self,
+        scheduled: ScheduledRequest,
+    ) -> Result<(), crate::error::KumoError> {
+        if scheduled.lease_id().is_some() {
+            self.release(&scheduled).await
+        } else {
+            self.frontier.push_request_force(scheduled.queued).await;
+            self.frontier.check_health().await
+        }
+    }
+
+    async fn requeue_deferred(
+        &self,
+        deferred: Vec<ScheduledRequest>,
+    ) -> Result<(), crate::error::KumoError> {
+        let mut first_error: Option<crate::error::KumoError> = None;
+
         for scheduled in deferred {
-            if scheduled.lease_id().is_some() {
-                self.release(&scheduled).await.ok();
-            } else {
-                self.frontier.push_request_force(scheduled.queued).await;
+            if let Err(err) = self.requeue_candidate(scheduled).await {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                } else {
+                    tracing::warn!(
+                        target: crate::logging::target::CRAWL,
+                        event = "scheduler.requeue_deferred_failed",
+                        error = %err,
+                        error_kind = err.kind().as_str(),
+                        "secondary error while returning deferred candidate to frontier"
+                    );
+                }
             }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 

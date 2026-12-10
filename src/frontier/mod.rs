@@ -118,6 +118,128 @@ impl FrontierLease {
     }
 }
 
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+#[derive(Debug, Clone)]
+struct SharedStoreError(std::sync::Arc<KumoError>);
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl fmt::Display for SharedStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(source) = std::error::Error::source(self.0.as_ref()) {
+            fmt::Display::fmt(source, f)
+        } else {
+            fmt::Display::fmt(self.0.as_ref(), f)
+        }
+    }
+}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl std::error::Error for SharedStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.0.as_ref())
+    }
+}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+#[derive(Debug)]
+struct LatchedMessageError(String);
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl fmt::Display for LatchedMessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl std::error::Error for LatchedMessageError {}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+enum LatchedDetail {
+    Owned(std::sync::Arc<KumoError>),
+    Summary { context: String, message: String },
+}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl LatchedDetail {
+    fn to_kumo_error(&self) -> KumoError {
+        match self {
+            Self::Owned(err) => {
+                let context = match err.as_ref() {
+                    KumoError::Store { context, .. } => context.clone(),
+                    _ => "frontier backend failure".to_string(),
+                };
+                KumoError::store(context, SharedStoreError(std::sync::Arc::clone(err)))
+            }
+            Self::Summary { context, message } => {
+                KumoError::store(context.clone(), LatchedMessageError(message.clone()))
+            }
+        }
+    }
+}
+
+/// Synchronized, non-consuming health latch for durable frontier backends.
+///
+/// Tracks the first unreported backend/persistence failure without performing
+/// proactive I/O on [`Frontier::check_health`].
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+pub(crate) struct HealthLatch {
+    has_error: std::sync::atomic::AtomicBool,
+    error: std::sync::Mutex<Option<LatchedDetail>>,
+}
+
+#[cfg(any(feature = "persistence", feature = "redis-frontier"))]
+impl HealthLatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            has_error: std::sync::atomic::AtomicBool::new(false),
+            error: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn latch_owned(&self, err: KumoError) {
+        let mut guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(LatchedDetail::Owned(std::sync::Arc::new(err)));
+            self.has_error.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn latch_ref(&self, err: &KumoError) {
+        let mut guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (context, message) = match err {
+                KumoError::Store { context, source } => (context.clone(), source.to_string()),
+                _ => ("frontier backend failure".to_string(), err.to_string()),
+            };
+            *guard = Some(LatchedDetail::Summary { context, message });
+            self.has_error.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), KumoError> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(detail) => Err(detail.to_kumo_error()),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "persistence")]
+    pub(crate) fn take_if_latched(&self) -> Option<KumoError> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        let err = guard.take().map(|detail| detail.to_kumo_error());
+        self.has_error.store(false, Ordering::Release);
+        err
+    }
+}
+
 /// Reason a leased request was moved to a dead-letter queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeadLetterReason {
@@ -190,6 +312,28 @@ pub trait Frontier: Send + Sync {
         self.pop_request()
             .await
             .map(|request| FrontierLease::ephemeral(request, ttl))
+    }
+
+    /// Lease the next crawl request for in-flight processing, propagating
+    /// backend or persistence errors instead of collapsing them to `None`.
+    ///
+    /// The default implementation delegates to [`lease_request`](Self::lease_request),
+    /// preserving compatibility with existing external [`Frontier`] implementations.
+    async fn try_lease_request(&self, ttl: Duration) -> Result<Option<FrontierLease>, KumoError> {
+        Ok(self.lease_request(ttl).await)
+    }
+
+    /// Inspect latched health state from prior non-`Result` [`Frontier`]
+    /// operations (`push`, `push_request`, `push_force`, `push_request_force`,
+    /// `pop`, `pop_request`, `lease_request`, `len`, `is_empty`, and
+    /// `next_ready_delay`).
+    ///
+    /// Implementations MUST NOT perform proactive disk or network probe I/O in
+    /// this method, and inspecting health MUST NOT clear an unreported error.
+    ///
+    /// The default implementation returns `Ok(())`.
+    async fn check_health(&self) -> Result<(), KumoError> {
+        Ok(())
     }
 
     /// Mark a leased request as completed.
