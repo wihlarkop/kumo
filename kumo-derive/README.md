@@ -1,19 +1,69 @@
 # kumo-derive
 
-Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) - generates [`Extract`] implementations from `#[extract(...)]` field annotations.
+Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) — generates [`Extract`] implementations from `#[extract(...)]` field annotations.
 
-> This crate is an implementation detail of kumo. You should not depend on it directly - use the `derive` feature flag on the main `kumo` crate instead.
+> This crate is an implementation detail of `kumo`. Do not depend on `kumo-derive` directly — enable the `derive` feature flag on `kumo` instead.
 
-## Usage
+## Version & Compatibility Status
 
-Enable the `derive` feature on `kumo`:
+- **Latest published crates.io release:** `kumo 0.5.0` with `kumo-derive 0.1.3`.
+  - Supports `String` and `Option<String>` fields.
+  - Macro expansion emits `::async_trait::async_trait` and (for `llm_fallback`) `::serde_json::*`, so published `0.5.0` consumers must keep `async-trait` (and `serde_json` when using `llm_fallback`) in direct `[dependencies]`.
+- **Unreleased `main` (candidate `kumo 0.6.0` / `kumo-derive 0.2.0`):**
+  - Adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs.
+  - Macro expansion now routes `async_trait` and `serde_json` through `::kumo::__private` ([#189](https://github.com/wihlarkop/kumo/pull/189)), so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]`.
+  - `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)); target `kumo`'s Rust **1.94+** MSRV.
+
+## Installation
+
+### Published `kumo 0.5.0` (`kumo-derive 0.1.3`)
 
 ```toml
 [dependencies]
-kumo = { version = "0.2", features = ["derive"] }
+kumo = { version = "0.5", features = ["derive"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+# Required on published kumo 0.5.0 when using #[extract(llm_fallback = "...")]:
+# serde_json = "1"
 ```
 
-Then annotate your struct:
+### Unreleased `main` (Candidate `kumo 0.6.0` / `kumo-derive 0.2.0`)
+
+```toml
+[dependencies]
+kumo = { git = "https://github.com/wihlarkop/kumo", features = ["derive"] }
+async-trait = "0.1" # needed if your crate implements `#[async_trait::async_trait] impl Spider`
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+```
+
+## Usage
+
+### Published `kumo 0.5.0` (`kumo-derive 0.1.3`)
+
+In published `0.5.0`, annotated fields use `String` or `Option<String>`:
+
+```rust
+use kumo::prelude::*;
+use serde::Serialize;
+
+#[derive(Extract, Serialize)]
+struct BookSummary {
+    #[extract(css = "h3 a", attr = "title")]
+    title: String,
+
+    #[extract(css = ".price_color", re = r"[\d.]+")]
+    price: String,
+
+    #[extract(css = "h3 a", attr = "href")]
+    href: Option<String>,
+}
+```
+
+### Unreleased `main` (Candidate `kumo-derive 0.2.0`)
+
+On `main`, `#[derive(Extract)]` also supports numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs:
 
 ```rust
 use kumo::prelude::*;
@@ -35,7 +85,7 @@ struct Book {
 }
 ```
 
-Call it in your spider:
+Call `extract_from` in your spider:
 
 ```rust
 async fn parse(&self, res: &Response) -> Result<Output<Self::Item>, KumoError> {
@@ -60,7 +110,7 @@ async fn parse(&self, res: &Response) -> Result<Output<Self::Item>, KumoError> {
 | `llm_fallback` | `llm_fallback = "the price"` | Fall back to an LLM when the selector returns empty. Single-value fields only; forbidden on `Vec<T>` and cannot be combined with `default`. Requires an LLM provider feature (`claude`, `openai`, etc.) and passing a client to `extract_from`. |
 | `llm_fallback` (bare) | `llm_fallback` | Same as above, using the field name as the extraction hint. |
 
-Nested structs use only `css` on the outer field. Put `attr`, `re`, `default`,
+Nested structs (unreleased `main`) use only `css` on the outer field. Put `attr`, `re`, `default`,
 `transform`, and `llm_fallback` on the nested struct's own fields:
 
 ```rust
@@ -85,18 +135,16 @@ struct Product {
 
 ## Field types
 
-- `String` - uses `unwrap_or_default()` on missing matches (empty string when not found)
-- Numeric scalars - parses the extracted string with `FromStr`; missing or invalid values return `KumoError`
-- `bool` - parses `true` or `false` with `FromStr`
-- `Option<T>` - stays as `None` when not found and parses when present
-- `Vec<T>` - collects all selector matches and parses each value
-- Nested `Extract` structs - extract from the first matching sub-element
-- `Option<Nested>` - extracts from the first matching sub-element or returns `None`
-- `Vec<Nested>` - extracts one nested value per matching sub-element
+- **Published `kumo 0.5.0` (`kumo-derive 0.1.3`):** `String` (`unwrap_or_default()`) and `Option<String>` (`None` when not found).
+- **Unreleased `main` (candidate `kumo-derive 0.2.0`):**
+  - `String` — uses `unwrap_or_default()` on missing matches (empty string when not found)
+  - Numeric scalars (`i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`) — parses the extracted string with `FromStr`; missing or invalid values return `KumoError`
+  - `bool` — parses `true` or `false` with `FromStr`
+  - `Option<T>` — stays as `None` when not found and parses when present
+  - `Vec<T>` — collects all selector matches and parses each value
+  - Nested `Extract` structs, `Option<Nested>`, and `Vec<Nested>` — extract from matching sub-elements
 
-Supported numeric scalars are `i8`, `i16`, `i32`, `i64`, `i128`, `isize`,
-`u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, and `f64`. Other field
-types produce a compile error. Use manual extraction when a field needs parsing
+Other field types produce a compile error. Use manual extraction when a field needs parsing
 into dates or custom types.
 
 Types may use their Rust prelude spelling or canonical `std`, `core`, and

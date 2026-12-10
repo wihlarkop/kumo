@@ -1,5 +1,5 @@
 ---
-description: kumo is an async web crawling framework for Rust - type-safe spiders, CSS/XPath/LLM extraction, pluggable stores, and OpenTelemetry built in.
+description: kumo is an async web crawling and extraction framework for Rust — Scrapy for Rust: lightweight, fast, reliable, and developer-friendly.
 ---
 
 # kumo
@@ -7,48 +7,26 @@ description: kumo is an async web crawling framework for Rust - type-safe spider
 [![CI](https://github.com/wihlarkop/kumo/actions/workflows/ci.yml/badge.svg)](https://github.com/wihlarkop/kumo/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/kumo.svg)](https://crates.io/crates/kumo)
 [![docs.rs](https://docs.rs/kumo/badge.svg)](https://docs.rs/kumo)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/wihlarkop/kumo/blob/main/LICENSE)
 
-**kumo** means spider/cloud in Japanese. It is an async web crawling framework
-for Rust - **Scrapy for Rust**.
+**Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
 
-It gives you a trait-based, async-first API for writing spiders that scrape,
-follow links, and store structured data - with batteries included for production
-crawls.
+**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, enforce robots and politeness policies, extract structured, semi-structured, or unstructured data, and write results to files, databases, or cloud object storage.
 
-## Why kumo?
+## Capabilities at a Glance
 
-|  | **kumo** | **Scrapy** (Python) | **Colly** (Go) |
-|---|---|---|---|
-| Language | Rust | Python | Go |
-| Type safety | Compile-time | Runtime | Partial |
-| Async model | Tokio (true async) | Twisted (event loop) | goroutines |
-| Memory safety | Guaranteed | GC | GC |
-| CSS / XPath / Regex / JSONPath | Yes | Yes | CSS only |
-| `#[derive(Extract)]` macro | Yes | No | No |
-| LLM extraction (Claude / OpenAI / Gemini / Ollama) | Yes | No | No |
-| Browser / JS rendering | Yes (chromiumoxide) | Yes (Playwright) | No |
-| Stealth mode (TLS/HTTP2 fingerprint spoofing) | Yes | No | No |
-| Distributed frontier (Redis) | Yes | Yes (scrapy-redis) | No |
-| Item stream API | Yes | No | No |
-| OpenTelemetry export | Yes | No | No |
-| Pluggable stores (JSONL, CSV, Postgres, SQLite, MySQL) | Yes | Yes (pipelines) | No |
-| Single binary deploy | Yes | No | Yes |
-| Binary size / startup | Small / instant | Large / slow | Small / fast |
+- **Crawling & Politeness:** Tokio `CrawlEngine` (`run()`, `run_all()`, `stream()`), per-domain `PolitenessPolicy`, `robots.txt` with `Crawl-delay`, `RateLimiter`, `AutoThrottle`, `StatusRetry`, `ProxyRotator`, `LinkExtractor`, `SitemapSpider`, Bloom filter dedup, and disk `.http_cache(dir)`.
+- **Extraction (Structured, Semi-Structured & Unstructured):**
+  - *Structured:* `#[derive(Extract)]` (`derive`), JSONPath (`jsonpath`), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama`).
+  - *Semi-structured:* CSS selectors (`res.css(...)`) and XPath (`xpath`) for HTML/XML.
+  - *Unstructured:* raw text/bytes (`res.text()`, `res.body()`, `el.text()`), regex (`res.re(...)`, `el.re_first(...)`), and free-form LLM extraction.
+- **Storage, Frontiers & Observability:** `JsonlStore`, `JsonStore`, `CsvStore`, `StdoutStore`, `PostgresStore`, `SqliteStore`, `MySqlStore`, `CloudStore`, `FileFrontier` (`persistence`), `RedisFrontier` (`redis-frontier`), headless Chromium (`browser`), TLS/HTTP2 spoofing (`stealth`), `CrawlEvent`, `CrawlHook`, `CrawlReport`, and OpenTelemetry (`otel`).
 
-**Benchmark snapshot** - 1,000 books, concurrency 16, median of 3 runs:
-
-| | **kumo** | Colly (Go) | Scrapy (Python) |
-|---|---|---|---|
-| Real site - Items/s | **76.7** | 73.5 | 53.3 |
-| Local server - Items/s | **12,346** | 4,098 | 180 |
-| Peak RSS | **12.5 MB** | 31.4 MB | 77.2 MB |
-
-On this local-server parsing workload, Kumo measured **3.0x faster than Colly,
-69x faster than Scrapy**. Treat these as workload-specific results, not
-universal production guarantees. Full methodology and reproduction steps in
-[`benchmark/`](https://github.com/wihlarkop/kumo/tree/main/benchmark).
+> **Benchmarks:** Methodology and harness scripts live in [`benchmark/`](https://github.com/wihlarkop/kumo/tree/main/benchmark). Historical cross-framework snapshot numbers conflicted with the committed local baseline and are undergoing provenance reconciliation in [#101](https://github.com/wihlarkop/kumo/issues/101).
 
 ## Quick Install
+
+Published on crates.io as **`kumo 0.5.0`** (with companion **`kumo-derive 0.1.3`**):
 
 ```toml
 [dependencies]
@@ -58,7 +36,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV notes, and the difference between published `kumo 0.5.0` and unreleased `main` changes.
+Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV/resolver caveats, and the difference between published `kumo 0.5.0` and unreleased `main`.
 
 ## 30-Second Example
 
