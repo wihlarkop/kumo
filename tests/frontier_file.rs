@@ -74,11 +74,20 @@ async fn flush_replaces_state_files_atomically_without_temp_leftovers() {
         .await;
     f.flush().await.unwrap();
 
-    assert!(dir.path().join("queue.json").exists());
-    assert!(dir.path().join("seen.json").exists());
-    assert!(!dir.path().join("queue.json.tmp").exists());
-    assert!(!dir.path().join("seen.json.tmp").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+    let filename = manifest["snapshot"]["file"].as_str().unwrap();
+    assert_eq!(filename, "snapshot-00000000000000000001.json");
+    assert!(dir.path().join(filename).is_file());
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "tmp")
+    }));
 
+    drop(f);
     let f = FileFrontier::open(dir.path()).unwrap();
     assert_eq!(f.len().await, 1);
 }
@@ -231,12 +240,19 @@ async fn flush_every_zero_disables_automatic_flush() {
     let f = FileFrontier::open(dir.path()).unwrap().flush_every(0);
 
     assert!(f.push("https://example.com/a".into(), 0).await);
-    assert!(!dir.path().join("queue.json").exists());
-    assert!(!dir.path().join("seen.json").exists());
+    let manifest_path = dir.path().join("manifest.json");
+    let first_snapshot = dir.path().join("snapshot-00000000000000000001.json");
+    assert!(!manifest_path.exists());
+    assert!(!first_snapshot.exists());
 
     f.flush().await.unwrap();
-    assert!(dir.path().join("queue.json").exists());
-    assert!(dir.path().join("seen.json").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest["snapshot"]["file"].as_str().unwrap(),
+        first_snapshot.file_name().unwrap().to_str().unwrap()
+    );
+    assert!(first_snapshot.is_file());
 }
 
 #[tokio::test]
@@ -273,15 +289,27 @@ async fn lease_request_moves_request_out_of_queue_until_ack() {
 
     let state = f.state().await;
     assert_eq!(state.queued, 0);
-    let leases = std::fs::read_to_string(dir.path().join("leases.json")).unwrap();
-    assert!(leases.contains("https://example.com/leased"));
+    let read_snapshot = || -> serde_json::Value {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap())
+                .unwrap();
+        let filename = manifest["snapshot"]["file"].as_str().unwrap();
+        serde_json::from_slice(&std::fs::read(dir.path().join(filename)).unwrap()).unwrap()
+    };
+    let snapshot = read_snapshot();
+    let leases = snapshot["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(
+        leases[0]["request"]["request"]["url"],
+        "https://example.com/leased"
+    );
 
     f.ack_lease(lease.id()).await.unwrap();
     let state = f.state().await;
     assert_eq!(state.queued, 0);
-    let leases = std::fs::read_to_string(dir.path().join("leases.json")).unwrap();
-    assert_eq!(leases, "[]");
+    assert!(read_snapshot()["leases"].as_array().unwrap().is_empty());
 
+    drop(f);
     let reopened = FileFrontier::open(dir.path()).unwrap();
     assert!(reopened.is_empty().await);
 }
@@ -358,10 +386,20 @@ async fn dead_letter_moves_lease_to_dead_letter_file() {
     let state = f.state().await;
     assert_eq!(state.queued, 0);
 
-    let dead_letters = std::fs::read_to_string(dir.path().join("dead_letters.json")).unwrap();
-    assert!(dead_letters.contains("https://example.com/dead"));
-    assert!(dead_letters.contains("failed"));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+    let filename = manifest["snapshot"]["file"].as_str().unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(filename)).unwrap()).unwrap();
+    let dead_letters = snapshot["dead_letters"].as_array().unwrap();
+    assert_eq!(dead_letters.len(), 1);
+    assert_eq!(
+        dead_letters[0]["request"]["request"]["url"],
+        "https://example.com/dead"
+    );
+    assert_eq!(dead_letters[0]["reason"], "failed");
 
+    drop(f);
     let reopened = FileFrontier::open(dir.path()).unwrap();
     assert!(reopened.is_empty().await);
 }
