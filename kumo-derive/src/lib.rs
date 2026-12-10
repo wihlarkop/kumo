@@ -208,7 +208,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     quote! {
                         props.insert(
                             #field_str.to_string(),
-                            ::serde_json::json!({ "type": "string", "description": #hint }),
+                            ::kumo::__private::serde_json::json!({ "type": "string", "description": #hint }),
                         );
                     }
                 })
@@ -252,9 +252,9 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
         quote! {
             if #(#missing_checks)||* {
                 if let Some(__llm_client) = llm {
-                    let mut props = ::serde_json::Map::new();
+                    let mut props = ::kumo::__private::serde_json::Map::new();
                     #(#schema_entries)*
-                    let __schema = ::serde_json::json!({
+                    let __schema = ::kumo::__private::serde_json::json!({
                         "type": "object",
                         "properties": props
                     });
@@ -407,7 +407,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .collect();
 
     Ok(quote! {
-        #[::async_trait::async_trait]
+        #[::kumo::__private::async_trait]
         impl ::kumo::extract::Extract for #name {
             async fn extract_from(
                 element: &::kumo::extract::Element,
