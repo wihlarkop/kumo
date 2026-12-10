@@ -15,7 +15,7 @@ use crate::{
     request::{CrawlRequest, FrontierRequest, StoredFrontierRequest},
 };
 
-use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId};
+use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId, HealthLatch};
 
 const DEFAULT_FLUSH_EVERY: usize = 100;
 const BLOOM_CAPACITY: usize = 1_000_000;
@@ -256,11 +256,16 @@ impl FrontierState {
         Ok(())
     }
 
-    fn record_push_and_maybe_flush(&mut self, dir: &Path, flush_every: usize) {
+    fn record_push_and_maybe_flush(
+        &mut self,
+        dir: &Path,
+        flush_every: usize,
+    ) -> Result<(), KumoError> {
         self.push_count = self.push_count.wrapping_add(1);
         if flush_every != 0 && self.push_count.is_multiple_of(flush_every) {
-            self.flush_to_disk(dir).ok();
+            self.flush_to_disk(dir)?;
         }
+        Ok(())
     }
 
     fn reclaim_expired_leases(&mut self, now: SystemTime) {
@@ -315,6 +320,15 @@ impl FrontierState {
 /// engine calls `flush()` on the frontier (end of crawl), though you should
 /// call `flush()` explicitly if you stop early.
 ///
+/// Any persistence failure during auto-flush or lease lifecycle operations is
+/// latched in memory so [`Frontier::check_health`] fails without performing
+/// proactive disk I/O, and [`Frontier::try_lease_request`] refuses to hand out
+/// new leases while latched (retaining the recoverable in-memory state under
+/// v1 partial four-file flush uncertainty). Explicit recovery requires either
+/// reopening via [`FileFrontier::open`] or calling [`FileFrontier::flush`]
+/// once storage recovers: `flush()` clears the latch only after a full
+/// snapshot write succeeds and still reports the prior latched error once.
+///
 /// # Example
 /// ```rust,ignore
 /// // Start a new crawl (or resume if state already exists):
@@ -325,6 +339,7 @@ pub struct FileFrontier {
     state: Mutex<FrontierState>,
     dir: PathBuf,
     flush_every: usize,
+    health_latch: HealthLatch,
 }
 
 /// Snapshot of a [`FileFrontier`] in-memory state.
@@ -433,6 +448,7 @@ impl FileFrontier {
             }),
             dir,
             flush_every: DEFAULT_FLUSH_EVERY,
+            health_latch: HealthLatch::new(),
         })
     }
 
@@ -461,9 +477,21 @@ impl FileFrontier {
 
     /// Flush current state to disk immediately. Call this before stopping the
     /// engine early if you want to resume the crawl later.
+    ///
+    /// If a prior auto-flush or persistence failure was latched, this writes a
+    /// fresh snapshot first; only after the write succeeds does it consume the
+    /// latch and return that prior error so unreported failures are never
+    /// silently cleared.
     pub async fn flush(&self) -> Result<(), KumoError> {
         let state = self.state.lock().await;
-        state.flush_to_disk(&self.dir)
+        if let Err(err) = state.flush_to_disk(&self.dir) {
+            self.health_latch.latch_ref(&err);
+            return Err(err);
+        }
+        if let Some(latched) = self.health_latch.take_if_latched() {
+            return Err(latched);
+        }
+        Ok(())
     }
 }
 
@@ -507,14 +535,18 @@ impl Frontier for FileFrontier {
         state
             .queue
             .push_back(FrontierRequest::new(request, depth, 0));
-        state.record_push_and_maybe_flush(&self.dir, self.flush_every);
+        if let Err(err) = state.record_push_and_maybe_flush(&self.dir, self.flush_every) {
+            self.health_latch.latch_owned(err);
+        }
         true
     }
 
     async fn push_request_force(&self, queued: FrontierRequest) {
         let mut state = self.state.lock().await;
         state.queue.push_back(queued);
-        state.record_push_and_maybe_flush(&self.dir, self.flush_every);
+        if let Err(err) = state.record_push_and_maybe_flush(&self.dir, self.flush_every) {
+            self.health_latch.latch_owned(err);
+        }
     }
 
     async fn pop_request(&self) -> Option<FrontierRequest> {
@@ -524,7 +556,12 @@ impl Frontier for FileFrontier {
     }
 
     async fn lease_request(&self, ttl: Duration) -> Option<FrontierLease> {
+        self.try_lease_request(ttl).await.ok().flatten()
+    }
+
+    async fn try_lease_request(&self, ttl: Duration) -> Result<Option<FrontierLease>, KumoError> {
         let mut state = self.state.lock().await;
+        self.health_latch.check()?;
         let now = SystemTime::now();
         state.reclaim_expired_leases(now);
 
@@ -537,24 +574,41 @@ impl Frontier for FileFrontier {
                 ttl_subsec_nanos = ttl.subsec_nanos(),
                 "cannot lease request: lease expiration cannot be represented as a finite millisecond timestamp"
             );
-            return None;
+            return Ok(None);
         };
 
-        let request = state.queue.pop_front()?;
+        let Some(request) = state.queue.pop_front() else {
+            return Ok(None);
+        };
         let id = state.next_lease_id(now);
         let active = ActiveLease::new(id, request, expires_at_ms, expires_at, 1);
         let lease = active.to_frontier_lease();
 
+        // Retain the in-memory lease before flushing; under v1 sequential
+        // four-file writes a partial flush leaves unknown disk state, so we
+        // withhold the lease from the caller and latch the error instead of
+        // claiming pre-commit disk rollback.
         state.leases.push(active);
-        state.flush_to_disk(&self.dir).ok();
+        if let Err(err) = state.flush_to_disk(&self.dir) {
+            self.health_latch.latch_ref(&err);
+            return Err(err);
+        }
 
-        Some(lease)
+        Ok(Some(lease))
+    }
+
+    async fn check_health(&self) -> Result<(), KumoError> {
+        self.health_latch.check()
     }
 
     async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
         let mut state = self.state.lock().await;
         state.remove_lease(lease_id);
-        state.flush_to_disk(&self.dir)
+        if let Err(err) = state.flush_to_disk(&self.dir) {
+            self.health_latch.latch_ref(&err);
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
@@ -562,7 +616,11 @@ impl Frontier for FileFrontier {
         if let Some(lease) = state.remove_lease(lease_id) {
             state.queue.push_back(lease.request);
         }
-        state.flush_to_disk(&self.dir)
+        if let Err(err) = state.flush_to_disk(&self.dir) {
+            self.health_latch.latch_ref(&err);
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn dead_letter(
@@ -580,7 +638,11 @@ impl Frontier for FileFrontier {
                 dead_lettered_at_ms: system_time_to_ms(SystemTime::now()),
             });
         }
-        state.flush_to_disk(&self.dir)
+        if let Err(err) = state.flush_to_disk(&self.dir) {
+            self.health_latch.latch_ref(&err);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn supports_leases(&self) -> bool {

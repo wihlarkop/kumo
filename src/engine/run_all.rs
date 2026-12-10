@@ -150,8 +150,10 @@ impl CrawlEngine {
                     );
                     continue;
                 }
+                let pushed = scheduler.push_request(request, 0).await;
+                scheduler.check_health().await?;
                 let stats = &mut stats_vec[idx];
-                if scheduler.push_request(request, 0).await {
+                if pushed {
                     stats.record_scheduled(&domain);
                     #[cfg(feature = "otel")]
                     crate::otel::record_request_scheduled(spider.name(), Some(idx), &domain);
@@ -233,7 +235,7 @@ impl CrawlEngine {
                             continue;
                         }
                         let (spider, scheduler) = &spider_entries[idx];
-                        match scheduler.poll_ready().await {
+                        match scheduler.poll_ready().await? {
                             SchedulerPoll::Ready(queued) => {
                                 let scheduled = *queued;
                                 let queued = scheduled.queued.clone();
@@ -329,7 +331,7 @@ impl CrawlEngine {
             if join_set.is_empty() {
                 let mut all_empty = true;
                 for (idx, (_, scheduler)) in spider_entries.iter().enumerate() {
-                    if stats_vec[idx].stop_reason.is_none() && !scheduler.is_empty().await {
+                    if stats_vec[idx].stop_reason.is_none() && !scheduler.try_is_empty().await? {
                         all_empty = false;
                         break;
                     }
@@ -418,7 +420,11 @@ impl CrawlEngine {
                                             let event_url = observer
                                                 .is_enabled()
                                                 .then(|| follow_request.url().to_string());
-                                            if scheduler.push_request(follow_request, follow_depth).await {
+                                            let pushed = scheduler
+                                                .push_request(follow_request, follow_depth)
+                                                .await;
+                                            scheduler.check_health().await?;
+                                            if pushed {
                                                 stats.record_scheduled(&domain);
                                                 #[cfg(feature = "otel")]
                                                 crate::otel::record_request_scheduled(
@@ -543,6 +549,7 @@ impl CrawlEngine {
                                         .scheduled_after(delay),
                                     )
                                     .await;
+                                scheduler.check_health().await?;
                                 scheduler.ack(&scheduled).await?;
                                 continue;
                             }
@@ -639,11 +646,14 @@ impl CrawlEngine {
                                             Some(spider_idx),
                                             domain,
                                         );
-                                        scheduler.push_request_force(FrontierRequest::new(
-                                            queued.request.clone(),
-                                            queued.depth,
-                                            queued.retry_count + 1,
-                                        )).await;
+                                        scheduler
+                                            .push_request_force(FrontierRequest::new(
+                                                queued.request.clone(),
+                                                queued.depth,
+                                                queued.retry_count + 1,
+                                            ))
+                                            .await;
+                                        scheduler.check_health().await?;
                                         scheduler.ack(&scheduled).await?;
                                         continue;
                                     }

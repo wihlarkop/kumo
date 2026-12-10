@@ -272,7 +272,9 @@ async fn seed_crawl(
             );
             continue;
         }
-        if scheduler.push_request(request, 0).await {
+        let pushed = scheduler.push_request(request, 0).await;
+        scheduler.check_health().await?;
+        if pushed {
             stats.record_scheduled(&domain);
             #[cfg(feature = "otel")]
             crate::otel::record_request_scheduled(spider.name(), None, &domain);
@@ -835,7 +837,7 @@ async fn run_crawl_loop_body(
         if !shutting_down {
             // Fill up to the concurrency limit.
             while state.join_set.len() < concurrency {
-                match scheduler.poll_ready().await {
+                match scheduler.poll_ready().await? {
                     SchedulerPoll::Ready(queued) => {
                         debug_assert!(state.current_request.is_none());
                         let tracked = TrackedRequest::new(*queued);
@@ -937,7 +939,7 @@ async fn run_crawl_loop_body(
             if shutting_down {
                 break;
             }
-            if scheduler.is_empty().await {
+            if scheduler.try_is_empty().await? {
                 break;
             }
             let idle_wait = next_wake.unwrap_or(std::time::Duration::from_millis(10));
@@ -1027,7 +1029,11 @@ async fn run_crawl_loop_body(
                                     let event_url = observer
                                         .is_enabled()
                                         .then(|| follow_request.url().to_string());
-                                    if scheduler.push_request(follow_request, follow_depth).await {
+                                    let pushed = scheduler
+                                        .push_request(follow_request, follow_depth)
+                                        .await;
+                                    scheduler.check_health().await?;
+                                    if pushed {
                                         stats.record_scheduled(&domain);
                                         #[cfg(feature = "otel")]
                                         crate::otel::record_request_scheduled(
@@ -1160,6 +1166,7 @@ async fn run_crawl_loop_body(
                                     .scheduled_after(delay),
                                 )
                                 .await;
+                            scheduler.check_health().await?;
                             if let Some(current) = state.current_request.as_mut() {
                                 current.ack(scheduler).await?;
                             }
@@ -1267,6 +1274,7 @@ async fn run_crawl_loop_body(
                                             queued.retry_count + 1,
                                         ))
                                         .await;
+                                    scheduler.check_health().await?;
                                     if let Some(current) = state.current_request.as_mut() {
                                         current.ack(scheduler).await?;
                                     }

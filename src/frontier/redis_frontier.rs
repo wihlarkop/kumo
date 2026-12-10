@@ -16,7 +16,7 @@ use crate::{
     request::{CrawlRequest, FrontierRequest, StoredFrontierRequest},
 };
 
-use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId};
+use super::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId, HealthLatch};
 
 const REDIS_BATCH_LIMIT: usize = 128;
 
@@ -559,21 +559,28 @@ struct RedisLeaseValue {
 /// - **Limitations:** Under default RESP2 connections, an idle socket closed
 ///   by Redis (`timeout`) is detected on the next dispatched command rather
 ///   than proactively. Multi-step operations (`prepare_ready_queue` +
-///   `lease_request`/`pop_request`, `lease_payload` + `release_lease`, `len`)
-///   do not span connections or roll back earlier steps on mid-sequence drops.
-///   `len()` still returns `0` when Redis is unavailable (not outage-safe
-///   termination), and Kumo does not guarantee exactly-once or unconditional
-///   at-least-once delivery.
+///   `try_lease_request`/`pop_request`, `lease_payload` + `release_lease`,
+///   `len`) do not span connections or roll back earlier steps on mid-sequence
+///   drops. When Redis or serialization fails on non-`Result` methods (`push`,
+///   `push_request`, `push_force`, `push_request_force`, `pop`, `pop_request`,
+///   `lease_request`, `len`, `next_ready_delay`), `RedisFrontier` latches the
+///   first error in memory and surfaces it via [`Frontier::check_health`] and
+///   [`Frontier::flush`] without proactive Redis probes; recovery requires
+///   creating a fresh [`RedisFrontier`] instance via [`RedisFrontier::new`].
+///   Kumo does not guarantee exactly-once or unconditional at-least-once
+///   delivery.
 ///
 /// # Error-Reporting Limitations
 ///
 /// Because [`Frontier::push`] and [`Frontier::push_request`] return `bool`,
-/// callers cannot distinguish a duplicate rejection from a confirmed
-/// pre-mutation rejection, a confirmed compensated rejection, an ambiguous
-/// network outcome, or a known/possible partial write; all non-confirmed
-/// outcomes return `false` and log structured diagnostics. Similarly,
-/// [`Frontier::push_force`] and [`Frontier::push_request_force`] return `()`
-/// and log classified failures instead of propagating a `Result`.
+/// callers cannot distinguish a duplicate rejection from a failure by the
+/// return value alone without calling [`Frontier::check_health`]; all
+/// non-confirmed outcomes return `false`, log structured diagnostics, and
+/// latch non-duplicate failures in memory. Similarly, [`Frontier::push_force`]
+/// and [`Frontier::push_request_force`] return `()`, log classified failures,
+/// and latch them for [`Frontier::check_health`]. Use
+/// [`Frontier::try_lease_request`] and [`Frontier::check_health`] to propagate
+/// backend failures instead of collapsing them.
 ///
 /// Supports both standard Redis (`redis://`) and TLS connections (`rediss://`).
 ///
@@ -602,6 +609,7 @@ pub struct RedisFrontier {
     dead_letters_key: String,
     worker_id: String,
     sequence: AtomicU64,
+    health_latch: HealthLatch,
 }
 
 #[derive(Clone)]
@@ -841,6 +849,7 @@ impl RedisFrontier {
             seen_key: seen_key.into(),
             worker_id: generate_worker_id(),
             sequence: AtomicU64::new(0),
+            health_latch: HealthLatch::new(),
         })
     }
 
@@ -863,7 +872,72 @@ impl RedisFrontier {
     }
 
     async fn conn(&self) -> Result<CachedConnection, KumoError> {
-        self.connections.acquire().await
+        match self.connections.acquire().await {
+            Ok(conn) => Ok(conn),
+            Err(err) => {
+                self.health_latch
+                    .latch_owned(Self::sanitize_store_error(&err));
+                Err(err)
+            }
+        }
+    }
+
+    fn trusted_redis_code(err: &redis::RedisError) -> &'static str {
+        match err.kind() {
+            redis::ErrorKind::Server(_) | redis::ErrorKind::Extension => match err.code() {
+                Some("ERR") => "ERR",
+                Some("EXECABORT") => "EXECABORT",
+                Some("LOADING") => "LOADING",
+                Some("NOSCRIPT") => "NOSCRIPT",
+                Some("MOVED") => "MOVED",
+                Some("ASK") => "ASK",
+                Some("TRYAGAIN") => "TRYAGAIN",
+                Some("CLUSTERDOWN") => "CLUSTERDOWN",
+                Some("CROSSSLOT") => "CROSSSLOT",
+                Some("MASTERDOWN") => "MASTERDOWN",
+                Some("READONLY") => "READONLY",
+                Some("NOTBUSY") => "NOTBUSY",
+                Some("WRONGTYPE") => "WRONGTYPE",
+                Some("NOPERM") => "NOPERM",
+                Some("NOAUTH") => "NOAUTH",
+                Some("WRONGPASS") => "WRONGPASS",
+                Some("OOM") => "OOM",
+                Some("BUSY") => "BUSY",
+                Some(_) => "UNKNOWN_EXTENSION",
+                None => "none",
+            },
+            _ => "none",
+        }
+    }
+
+    fn sanitized_redis_error(
+        context: &str,
+        err: &redis::RedisError,
+        outcome: Option<EnqueueFailureClass>,
+    ) -> KumoError {
+        let category = err.category();
+        let code = Self::trusted_redis_code(err);
+        let msg = match outcome {
+            Some(outcome) => format!(
+                "{context} failed (outcome={}, category={category}, code={code})",
+                outcome.as_str()
+            ),
+            None => format!("{context} failed (category={category}, code={code})"),
+        };
+        KumoError::store_msg(msg)
+    }
+
+    fn sanitize_store_error(err: &KumoError) -> KumoError {
+        match err {
+            KumoError::Store { context, source } => {
+                if let Some(redis_err) = source.downcast_ref::<redis::RedisError>() {
+                    Self::sanitized_redis_error(context, redis_err, None)
+                } else {
+                    KumoError::store_msg(format!("{context} failed"))
+                }
+            }
+            _ => KumoError::store_msg("redis frontier operation failed"),
+        }
     }
 
     fn map_redis_error(
@@ -873,17 +947,9 @@ impl RedisFrontier {
         err: redis::RedisError,
     ) -> KumoError {
         self.connections.handle_error(generation, &err);
+        let sanitized = Self::sanitized_redis_error(context, &err, None);
+        self.health_latch.latch_owned(sanitized);
         KumoError::store(context, err)
-    }
-
-    fn opt_redis<T>(&self, generation: u64, res: redis::RedisResult<T>) -> Option<T> {
-        match res {
-            Ok(val) => Some(val),
-            Err(err) => {
-                self.connections.handle_error(generation, &err);
-                None
-            }
-        }
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -891,31 +957,40 @@ impl RedisFrontier {
         format!("{prefix}-{}-{sequence:020}-{}", now_ms(), self.worker_id)
     }
 
-    fn serialize_request(queued: &FrontierRequest) -> Option<String> {
-        serde_json::to_string(&StoredFrontierRequest::from(queued)).ok()
+    fn serialize_request(queued: &FrontierRequest) -> Result<String, KumoError> {
+        serde_json::to_string(&StoredFrontierRequest::from(queued)).map_err(|_| {
+            KumoError::store_msg("serialize redis frontier request failed (category=serialization)")
+        })
     }
 
     fn priority_score(queued: &FrontierRequest) -> i32 {
         queued.request().priority_value().saturating_neg()
     }
 
-    fn ready_member(&self, request: String) -> Option<String> {
+    fn ready_member(&self, request: String) -> Result<String, KumoError> {
         serde_json::to_string(&RedisReadyRequest {
             id: self.next_id("ready"),
             request,
         })
-        .ok()
+        .map_err(|_| {
+            KumoError::store_msg("serialize redis ready member failed (category=serialization)")
+        })
     }
 
-    fn request_from_ready_member(member: &str) -> Option<FrontierRequest> {
-        let ready: RedisReadyRequest = serde_json::from_str(member).ok()?;
+    fn request_from_ready_member(member: &str) -> Result<FrontierRequest, KumoError> {
+        let ready: RedisReadyRequest = serde_json::from_str(member).map_err(|_| {
+            KumoError::store_msg("parse redis ready member failed (category=deserialization)")
+        })?;
         Self::deserialize_request(&ready.request)
     }
 
-    fn deserialize_request(raw: &str) -> Option<FrontierRequest> {
-        serde_json::from_str::<StoredFrontierRequest>(raw)
-            .ok()
-            .and_then(|stored| FrontierRequest::try_from(stored).ok())
+    fn deserialize_request(raw: &str) -> Result<FrontierRequest, KumoError> {
+        let stored: StoredFrontierRequest = serde_json::from_str(raw).map_err(|_| {
+            KumoError::store_msg("parse redis frontier request failed (category=deserialization)")
+        })?;
+        FrontierRequest::try_from(stored).map_err(|_| {
+            KumoError::store_msg("invalid stored redis frontier request (category=deserialization)")
+        })
     }
 
     async fn reclaim_expired_leases(&self, leased: &mut CachedConnection) -> Result<(), KumoError> {
@@ -990,13 +1065,30 @@ impl RedisFrontier {
             .hget(&self.leases_key, lease_id.as_str())
             .await
             .map_err(|e| self.map_redis_error(generation, "redis lease payload", e))?;
-        Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
+        match raw {
+            Some(raw) => match serde_json::from_str::<RedisLeaseValue>(&raw) {
+                Ok(payload) => Ok(Some(payload)),
+                Err(_) => {
+                    let err = KumoError::store_msg(
+                        "parse redis lease payload failed (category=deserialization)",
+                    );
+                    self.health_latch.latch_ref(&err);
+                    Err(err)
+                }
+            },
+            None => Ok(None),
+        }
     }
 
-    async fn zcard_or_zero(&self, leased: &mut CachedConnection, key: &str) -> usize {
+    async fn zcard_or_latch(&self, leased: &mut CachedConnection, key: &str) -> Option<usize> {
         let generation = leased.generation();
-        self.opt_redis(generation, leased.conn_mut().zcard(key).await)
-            .unwrap_or(0)
+        match leased.conn_mut().zcard(key).await {
+            Ok(count) => Some(count),
+            Err(err) => {
+                let _ = self.map_redis_error(generation, "redis zcard", err);
+                None
+            }
+        }
     }
 
     fn log_write_failure(
@@ -1115,27 +1207,35 @@ impl Frontier for RedisFrontier {
         // Serialize and build the ready member before touching Redis so local
         // encoding errors never mutate Redis state.
         let queued = FrontierRequest::new(request, depth, 0);
-        let Some(entry) = Self::serialize_request(&queued) else {
-            self.log_write_failure(
-                "push_request",
-                &queued,
-                EnqueueFailureClass::ConfirmedPreMutation,
-                "serialization",
-                "none",
-                "failed to serialize request before enqueue",
-            );
-            return false;
+        let entry = match Self::serialize_request(&queued) {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.log_write_failure(
+                    "push_request",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "serialization",
+                    "none",
+                    "failed to serialize request before enqueue",
+                );
+                self.health_latch.latch_owned(err);
+                return false;
+            }
         };
-        let Some(member) = self.ready_member(entry) else {
-            self.log_write_failure(
-                "push_request",
-                &queued,
-                EnqueueFailureClass::ConfirmedPreMutation,
-                "serialization",
-                "none",
-                "failed to serialize ready member before enqueue",
-            );
-            return false;
+        let member = match self.ready_member(entry) {
+            Ok(member) => member,
+            Err(err) => {
+                self.log_write_failure(
+                    "push_request",
+                    &queued,
+                    EnqueueFailureClass::ConfirmedPreMutation,
+                    "serialization",
+                    "none",
+                    "failed to serialize ready member before enqueue",
+                );
+                self.health_latch.latch_owned(err);
+                return false;
+            }
         };
 
         let dont_filter = queued.request().dont_filter_enabled();
@@ -1154,7 +1254,8 @@ impl Frontier for RedisFrontier {
         // `Frontier::push_request` returns `bool`, so duplicates, confirmed
         // rejections, ambiguous network failures, and partial writes all
         // return `false`; never return `true` unless Redis explicitly confirms
-        // `"ENQUEUED"`.
+        // `"ENQUEUED"`. Any non-`"ENQUEUED"` / non-`"DUPLICATE"` outcome latches
+        // a health error for `check_health`.
         let result: Result<(String, String), ScriptExecError> = eval_cached_script(
             &ENQUEUE_SCRIPT_CACHED,
             leased.conn_mut(),
@@ -1181,6 +1282,10 @@ impl Frontier for RedisFrontier {
                         "none",
                         &detail,
                     );
+                    self.health_latch.latch_owned(KumoError::store_msg(format!(
+                        "redis enqueue failed (outcome={})",
+                        EnqueueFailureClass::ConfirmedPreMutation.as_str()
+                    )));
                     false
                 }
                 "REJECTED_COMPENSATED" => {
@@ -1192,6 +1297,10 @@ impl Frontier for RedisFrontier {
                         "none",
                         &detail,
                     );
+                    self.health_latch.latch_owned(KumoError::store_msg(format!(
+                        "redis enqueue failed (outcome={})",
+                        EnqueueFailureClass::ConfirmedCompensated.as_str()
+                    )));
                     false
                 }
                 "PARTIAL_WRITE" => {
@@ -1203,6 +1312,10 @@ impl Frontier for RedisFrontier {
                         "none",
                         &detail,
                     );
+                    self.health_latch.latch_owned(KumoError::store_msg(format!(
+                        "redis enqueue failed (outcome={})",
+                        EnqueueFailureClass::KnownPartialWrite.as_str()
+                    )));
                     false
                 }
                 "PARTIAL_OR_UNKNOWN" => {
@@ -1214,6 +1327,10 @@ impl Frontier for RedisFrontier {
                         "none",
                         &detail,
                     );
+                    self.health_latch.latch_owned(KumoError::store_msg(format!(
+                        "redis enqueue failed (outcome={})",
+                        EnqueueFailureClass::PossiblePartialWrite.as_str()
+                    )));
                     false
                 }
                 unexpected => {
@@ -1226,12 +1343,21 @@ impl Frontier for RedisFrontier {
                         "none",
                         &msg,
                     );
+                    self.health_latch.latch_owned(KumoError::store_msg(format!(
+                        "redis enqueue returned unexpected status (outcome={})",
+                        EnqueueFailureClass::PossiblePartialWrite.as_str()
+                    )));
                     false
                 }
             },
             Err(ScriptExecError::EvalSha(err)) => {
                 self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request", &queued, &err, true);
+                self.health_latch.latch_owned(Self::sanitized_redis_error(
+                    "redis enqueue",
+                    &err,
+                    Some(classify_redis_write_error(&err, true)),
+                ));
                 false
             }
             Err(ScriptExecError::ScriptLoad(err)) => {
@@ -1247,6 +1373,11 @@ impl Frontier for RedisFrontier {
                     err.code().unwrap_or("none"),
                     &detail,
                 );
+                self.health_latch.latch_owned(Self::sanitized_redis_error(
+                    "redis enqueue script load",
+                    &err,
+                    Some(EnqueueFailureClass::ConfirmedPreMutation),
+                ));
                 false
             }
         }
@@ -1255,31 +1386,39 @@ impl Frontier for RedisFrontier {
     async fn push_request_force(&self, queued: FrontierRequest) {
         // Serialize and prepare payloads before opening a Redis connection.
         // `Frontier::push_request_force` returns `()`, so failures are logged
-        // rather than propagated to callers.
-        let Some(entry) = Self::serialize_request(&queued) else {
-            self.log_write_failure(
-                "push_request_force",
-                &queued,
-                EnqueueFailureClass::ConfirmedPreMutation,
-                "serialization",
-                "none",
-                "failed to serialize request before forced enqueue",
-            );
-            return;
-        };
-
-        let scheduled_at = queued.scheduled_at().and_then(system_time_to_ms);
-        if let Some(score) = scheduled_at.filter(|&scheduled_at| scheduled_at > now_ms()) {
-            let Some(ready_member) = self.ready_member(entry.clone()) else {
+        // and latched for `check_health`.
+        let entry = match Self::serialize_request(&queued) {
+            Ok(entry) => entry,
+            Err(err) => {
                 self.log_write_failure(
-                    "push_request_force_delayed",
+                    "push_request_force",
                     &queued,
                     EnqueueFailureClass::ConfirmedPreMutation,
                     "serialization",
                     "none",
-                    "failed to serialize ready member before delayed enqueue",
+                    "failed to serialize request before forced enqueue",
                 );
+                self.health_latch.latch_owned(err);
                 return;
+            }
+        };
+
+        let scheduled_at = queued.scheduled_at().and_then(system_time_to_ms);
+        if let Some(score) = scheduled_at.filter(|&scheduled_at| scheduled_at > now_ms()) {
+            let ready_member = match self.ready_member(entry.clone()) {
+                Ok(ready_member) => ready_member,
+                Err(err) => {
+                    self.log_write_failure(
+                        "push_request_force_delayed",
+                        &queued,
+                        EnqueueFailureClass::ConfirmedPreMutation,
+                        "serialization",
+                        "none",
+                        "failed to serialize ready member before delayed enqueue",
+                    );
+                    self.health_latch.latch_owned(err);
+                    return;
+                }
             };
             let delayed = RedisDelayedRequest {
                 id: self.next_id("delayed"),
@@ -1287,16 +1426,22 @@ impl Frontier for RedisFrontier {
                 priority_score: Self::priority_score(&queued),
                 ready_member,
             };
-            let Ok(member) = serde_json::to_string(&delayed) else {
-                self.log_write_failure(
-                    "push_request_force_delayed",
-                    &queued,
-                    EnqueueFailureClass::ConfirmedPreMutation,
-                    "serialization",
-                    "none",
-                    "failed to serialize delayed member before enqueue",
-                );
-                return;
+            let member = match serde_json::to_string(&delayed) {
+                Ok(member) => member,
+                Err(_) => {
+                    self.log_write_failure(
+                        "push_request_force_delayed",
+                        &queued,
+                        EnqueueFailureClass::ConfirmedPreMutation,
+                        "serialization",
+                        "none",
+                        "failed to serialize delayed member before enqueue",
+                    );
+                    self.health_latch.latch_owned(KumoError::store_msg(
+                        "serialize redis delayed member failed (category=serialization)",
+                    ));
+                    return;
+                }
             };
             let Some(mut leased) = self
                 .acquire_write_conn("push_request_force_delayed", &queued)
@@ -1312,18 +1457,27 @@ impl Frontier for RedisFrontier {
             if let Err(err) = result {
                 self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request_force_delayed", &queued, &err, false);
+                self.health_latch.latch_owned(Self::sanitized_redis_error(
+                    "redis push force delayed",
+                    &err,
+                    Some(classify_redis_write_error(&err, false)),
+                ));
             }
         } else {
-            let Some(member) = self.ready_member(entry) else {
-                self.log_write_failure(
-                    "push_request_force",
-                    &queued,
-                    EnqueueFailureClass::ConfirmedPreMutation,
-                    "serialization",
-                    "none",
-                    "failed to serialize ready member before forced enqueue",
-                );
-                return;
+            let member = match self.ready_member(entry) {
+                Ok(member) => member,
+                Err(err) => {
+                    self.log_write_failure(
+                        "push_request_force",
+                        &queued,
+                        EnqueueFailureClass::ConfirmedPreMutation,
+                        "serialization",
+                        "none",
+                        "failed to serialize ready member before forced enqueue",
+                    );
+                    self.health_latch.latch_owned(err);
+                    return;
+                }
             };
             let Some(mut leased) = self.acquire_write_conn("push_request_force", &queued).await
             else {
@@ -1337,6 +1491,11 @@ impl Frontier for RedisFrontier {
             if let Err(err) = result {
                 self.connections.handle_error(generation, &err);
                 self.log_redis_write_error("push_request_force", &queued, &err, false);
+                self.health_latch.latch_owned(Self::sanitized_redis_error(
+                    "redis push force",
+                    &err,
+                    Some(classify_redis_write_error(&err, false)),
+                ));
             }
         }
     }
@@ -1345,55 +1504,93 @@ impl Frontier for RedisFrontier {
         let mut leased = self.conn().await.ok()?;
         self.prepare_ready_queue(&mut leased).await.ok()?;
         let generation = leased.generation();
-        let member: Option<String> = self.opt_redis(
-            generation,
-            eval_cached_script(
-                &POP_READY_SCRIPT_CACHED,
-                leased.conn_mut(),
-                &[&self.ready_key],
-                |_| {},
-            )
-            .await
-            .map_err(ScriptExecError::into_redis_error),
-        )?;
-        Self::request_from_ready_member(&member?)
+        let member: Option<String> = match eval_cached_script(
+            &POP_READY_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[&self.ready_key],
+            |_| {},
+        )
+        .await
+        {
+            Ok(member) => member,
+            Err(err) => {
+                let _ =
+                    self.map_redis_error(generation, "redis pop request", err.into_redis_error());
+                return None;
+            }
+        };
+        let member = member?;
+        match Self::request_from_ready_member(&member) {
+            Ok(request) => Some(request),
+            Err(err) => {
+                self.health_latch.latch_owned(err);
+                None
+            }
+        }
     }
 
     async fn lease_request(&self, ttl: Duration) -> Option<FrontierLease> {
-        let mut leased = self.conn().await.ok()?;
-        self.prepare_ready_queue(&mut leased).await.ok()?;
+        self.try_lease_request(ttl).await.ok().flatten()
+    }
+
+    async fn try_lease_request(&self, ttl: Duration) -> Result<Option<FrontierLease>, KumoError> {
+        self.health_latch.check()?;
+        let mut leased = self
+            .conn()
+            .await
+            .map_err(|e| Self::sanitize_store_error(&e))?;
+        self.prepare_ready_queue(&mut leased)
+            .await
+            .map_err(|e| Self::sanitize_store_error(&e))?;
 
         let id = FrontierLeaseId::new(self.next_id("redis-lease"));
         let expires_at = SystemTime::now() + ttl;
-        let expires_at_ms = system_time_to_ms(expires_at)?;
+        let Some(expires_at_ms) = system_time_to_ms(expires_at) else {
+            return Ok(None);
+        };
         let generation = leased.generation();
-        let result: Option<(String, u32)> = self.opt_redis(
-            generation,
-            eval_cached_script(
-                &LEASE_SCRIPT_CACHED,
-                leased.conn_mut(),
-                &[
-                    &self.ready_key,
-                    &self.leases_key,
-                    &self.lease_deadlines_key,
-                    &self.delivery_counts_key,
-                ],
-                |cmd| {
-                    cmd.arg(id.as_str()).arg(expires_at_ms);
-                },
-            )
-            .await
-            .map_err(ScriptExecError::into_redis_error),
-        )?;
+        let result: Option<(String, u32)> = eval_cached_script(
+            &LEASE_SCRIPT_CACHED,
+            leased.conn_mut(),
+            &[
+                &self.ready_key,
+                &self.leases_key,
+                &self.lease_deadlines_key,
+                &self.delivery_counts_key,
+            ],
+            |cmd| {
+                cmd.arg(id.as_str()).arg(expires_at_ms);
+            },
+        )
+        .await
+        .map_err(|e| {
+            let redis_err = e.into_redis_error();
+            self.connections.handle_error(generation, &redis_err);
+            let sanitized = Self::sanitized_redis_error("redis lease request", &redis_err, None);
+            self.health_latch.latch_ref(&sanitized);
+            sanitized
+        })?;
 
-        let (raw, delivery_count) = result?;
-        let request = Self::deserialize_request(&raw)?;
-        Some(FrontierLease::new(
+        let Some((raw, delivery_count)) = result else {
+            return Ok(None);
+        };
+        let request = match Self::deserialize_request(&raw) {
+            Ok(request) => request,
+            Err(err) => {
+                self.health_latch.latch_ref(&err);
+                return Err(err);
+            }
+        };
+        Ok(Some(FrontierLease::new(
             id,
             request,
             Some(expires_at),
             delivery_count,
-        ))
+        )))
+    }
+
+    async fn check_health(&self) -> Result<(), KumoError> {
+        self.health_latch.check()
     }
 
     async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
@@ -1418,17 +1615,22 @@ impl Frontier for RedisFrontier {
 
     async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
         let mut leased = self.conn().await?;
-        let Some(lease) = self
-            .lease_payload(lease_id, &mut leased)
-            .await?
-            .and_then(|payload| {
-                Self::deserialize_request(&payload.request).map(|queued| (payload, queued))
-            })
-        else {
+        let Some(payload) = self.lease_payload(lease_id, &mut leased).await? else {
             return Ok(());
         };
-        let Some(member) = self.ready_member(lease.0.request) else {
-            return Ok(());
+        let queued = match Self::deserialize_request(&payload.request) {
+            Ok(queued) => queued,
+            Err(err) => {
+                self.health_latch.latch_ref(&err);
+                return Err(err);
+            }
+        };
+        let member = match self.ready_member(payload.request) {
+            Ok(member) => member,
+            Err(err) => {
+                self.health_latch.latch_ref(&err);
+                return Err(err);
+            }
         };
         let generation = leased.generation();
         eval_cached_script::<i64>(
@@ -1437,7 +1639,7 @@ impl Frontier for RedisFrontier {
             &[&self.leases_key, &self.lease_deadlines_key, &self.ready_key],
             |cmd| {
                 cmd.arg(lease_id.as_str())
-                    .arg(Self::priority_score(&lease.1))
+                    .arg(Self::priority_score(&queued))
                     .arg(member);
             },
         )
@@ -1480,13 +1682,17 @@ impl Frontier for RedisFrontier {
     async fn next_ready_delay(&self) -> Option<Duration> {
         let mut leased = self.conn().await.ok()?;
         let generation = leased.generation();
-        let due: Vec<(String, f64)> = self.opt_redis(
-            generation,
-            leased
-                .conn_mut()
-                .zrange_withscores(&self.delayed_key, 0, 0)
-                .await,
-        )?;
+        let due: Vec<(String, f64)> = match leased
+            .conn_mut()
+            .zrange_withscores(&self.delayed_key, 0, 0)
+            .await
+        {
+            Ok(due) => due,
+            Err(err) => {
+                let _ = self.map_redis_error(generation, "redis next ready delay", err);
+                return None;
+            }
+        };
         let (_, score) = due.into_iter().next()?;
         let score = u64::try_from(score.max(0.0) as u128).ok()?;
         Some(
@@ -1500,9 +1706,19 @@ impl Frontier for RedisFrontier {
         let Ok(mut leased) = self.conn().await else {
             return 0;
         };
-        self.prepare_ready_queue(&mut leased).await.ok();
-        let queued = self.zcard_or_zero(&mut leased, &self.ready_key).await;
-        let delayed = self.zcard_or_zero(&mut leased, &self.delayed_key).await;
+        if self.prepare_ready_queue(&mut leased).await.is_err() {
+            return 0;
+        }
+        let Some(queued) = self.zcard_or_latch(&mut leased, &self.ready_key).await else {
+            return 0;
+        };
+        let Some(delayed) = self.zcard_or_latch(&mut leased, &self.delayed_key).await else {
+            return 0;
+        };
         queued + delayed
+    }
+
+    async fn flush(&self) -> Result<(), KumoError> {
+        self.health_latch.check()
     }
 }
