@@ -30,6 +30,7 @@ pub struct HttpFetcher {
     client: Client,
     policy: HttpClientPolicy,
     proxy_clients: Arc<RwLock<HashMap<String, Client>>>,
+    managed: bool,
 }
 
 impl HttpFetcher {
@@ -45,7 +46,19 @@ impl HttpFetcher {
             client,
             policy,
             proxy_clients: Arc::new(RwLock::new(HashMap::new())),
+            managed: false,
         }
+    }
+
+    pub(crate) fn managed(client: Client, policy: HttpClientPolicy) -> Self {
+        Self {
+            managed: true,
+            ..Self::with_policy(client, policy)
+        }
+    }
+
+    pub(crate) fn request_timeout(&self) -> Option<std::time::Duration> {
+        self.policy.request_timeout()
     }
 
     /// Enforce an opt-in decoded entity-body limit (`max_bytes`) on responses
@@ -57,7 +70,7 @@ impl HttpFetcher {
         self
     }
 
-    async fn client_for(&self, request: &FetchRequest) -> Result<Client, KumoError> {
+    pub(crate) async fn client_for(&self, request: &FetchRequest) -> Result<Client, KumoError> {
         let Some(ref proxy_url) = request.proxy else {
             return Ok(self.client.clone());
         };
@@ -71,12 +84,12 @@ impl HttpFetcher {
         }
 
         let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(KumoError::Fetch)?;
-        let new_client = self
-            .policy
-            .reqwest_builder()
-            .proxy(proxy)
-            .build()
-            .map_err(KumoError::Fetch)?;
+        let builder = if self.managed {
+            self.policy.managed_builder()
+        } else {
+            self.policy.reqwest_builder()
+        };
+        let new_client = builder.proxy(proxy).build().map_err(KumoError::Fetch)?;
 
         let mut cache = self.proxy_clients.write().await;
         Ok(cache.entry(proxy_url.clone()).or_insert(new_client).clone())
@@ -87,7 +100,25 @@ impl HttpFetcher {
 impl Fetcher for HttpFetcher {
     async fn fetch(&self, request: &FetchRequest) -> Result<Response, KumoError> {
         let client = self.client_for(request).await?;
+        let outgoing = Self::build_request(&client, request)?;
+        let start = std::time::Instant::now();
+        let res = client.execute(outgoing).await.map_err(KumoError::Fetch)?;
+        self.read_response(
+            res,
+            request,
+            request.url().to_string(),
+            start,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+}
 
+impl HttpFetcher {
+    pub(crate) fn build_request(
+        client: &Client,
+        request: &FetchRequest,
+    ) -> Result<reqwest::Request, KumoError> {
         let mut builder = client.request(request.method.clone(), request.url());
 
         for (name, value) in &request.headers {
@@ -98,8 +129,18 @@ impl Fetcher for HttpFetcher {
             builder = builder.body(body.clone());
         }
 
-        let start = std::time::Instant::now();
-        let res = builder.send().await.map_err(KumoError::Fetch)?;
+        builder.build().map_err(KumoError::Fetch)
+    }
+
+    pub(crate) async fn read_response(
+        &self,
+        res: reqwest::Response,
+        request: &FetchRequest,
+        response_url: String,
+        start: std::time::Instant,
+        previous_network_time: std::time::Duration,
+    ) -> Result<Response, KumoError> {
+        let request_url = request.managed_identity().unwrap_or_else(|| request.url());
         let status = res.status().as_u16();
         let headers = res.headers().clone();
 
@@ -121,7 +162,7 @@ impl Fetcher for HttpFetcher {
                 }
             }
             Some(max_bytes) => {
-                let raw = read_bounded_bytes(res, request.url(), status, max_bytes).await?;
+                let raw = read_bounded_bytes(res, request_url, status, max_bytes).await?;
                 if is_text {
                     ResponseBody::Text(decode_bounded_text(
                         raw,
@@ -132,7 +173,7 @@ impl Fetcher for HttpFetcher {
                 }
             }
         };
-        let elapsed = start.elapsed();
+        let elapsed = previous_network_time.saturating_add(start.elapsed());
         let byte_count = match &body {
             ResponseBody::Text(s) => s.len() as u64,
             ResponseBody::Bytes(b) => b.len() as u64,
@@ -140,7 +181,7 @@ impl Fetcher for HttpFetcher {
         tracing::debug!(
             target: target::REQUEST,
             event = event::REQUEST_FETCH,
-            url = %request.url(),
+            url = %request_url,
             method = %request.method,
             status,
             bytes = byte_count,
@@ -148,13 +189,7 @@ impl Fetcher for HttpFetcher {
             "request.fetch"
         );
 
-        Ok(Response::new(
-            request.url().to_string(),
-            status,
-            headers,
-            elapsed,
-            body,
-        ))
+        Ok(Response::new(response_url, status, headers, elapsed, body))
     }
 }
 

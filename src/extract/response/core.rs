@@ -115,7 +115,9 @@ impl Response {
         self.fetch_stats
     }
 
-    /// The URL of the fetched page.
+    /// The response URL used by relative-link resolution. For the engine's
+    /// managed standard HTTP path this is the effective terminal URL. Other
+    /// fetchers supply the URL according to their own contract.
     pub fn url(&self) -> &str {
         &self.url
     }

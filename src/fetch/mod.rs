@@ -2,6 +2,7 @@ pub mod cache;
 pub(crate) mod client_policy;
 pub mod http;
 pub mod mock;
+pub(crate) mod redirect;
 
 #[cfg(feature = "browser")]
 pub mod browser;

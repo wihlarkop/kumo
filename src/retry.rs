@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::error::KumoError;
+use crate::error::{KumoError, ManagedHttpError};
 
 const JITTER_FRACTION: f64 = 0.25;
 
@@ -143,7 +143,10 @@ impl RetryPolicy {
                     self.retriable_statuses.contains(status)
                 }
             }
-            KumoError::Fetch(_) => self.retriable_statuses.is_empty(),
+            KumoError::Fetch(_) | KumoError::ManagedHttp(ManagedHttpError::DeadlineExceeded) => {
+                self.retriable_statuses.is_empty()
+            }
+            KumoError::ManagedHttp(_) => false,
             // Never retry response-size policy rejections or parse/store/domain/depth/llm/browser/hook errors.
             KumoError::ResponseTooLarge { .. }
             | KumoError::Parse { .. }
@@ -179,6 +182,14 @@ impl RetryPolicy {
     }
 
     /// Return `true` if `err` should trigger a retry under this policy.
+    pub(crate) fn allows_spider_retry(&self, err: &KumoError) -> bool {
+        match err {
+            KumoError::ManagedHttp(_) => self.is_retriable_error(err),
+            KumoError::ResponseTooLarge { .. } => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn is_retriable(&self, err: &KumoError) -> bool {
         self.is_retriable_error(err)
     }

@@ -14,6 +14,19 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 
 ### Unreleased
 
+- Managed standard HTTP and per-request proxy clients apply scope, robots,
+  and hostname admission at every application hop in both engine modes.
+  The terminal URL is used for relative links. The queued URL still drives
+  hooks, stats, and retries. Managed responses bypass the legacy disk cache.
+  Customized, direct, browser, fallback, and stealth clients stay opaque.
+- **0.6.0 migration.** Add a `KumoError::ManagedHttp(reason)` arm to exhaustive
+  matches. The public `kumo::error::ManagedHttpError` enum starts with
+  `DeadlineExceeded`, `RedirectLimit`, and `UnsupportedRedirectTarget`.
+  Include a wildcard when matching the non-exhaustive reason enum. The
+  existing `KumoErrorKind::Fetch` category still covers these failures.
+  Configured deadline exhaustion uses existing fetch retry eligibility.
+  Redirect limit and unsupported targets are terminal for retry decisions.
+
 - Migrated the optional `stealth` feature from yanked `wreq 5.3.0` and
   `GPL-3.0` `wreq-util 2.2.6` to `wreq 0.16.5` and `wreq-util 0.2.1`
   (`Apache-2.0`), preserving public `StealthProfile` / `StealthHttpFetcher`

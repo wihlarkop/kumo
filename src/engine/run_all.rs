@@ -10,7 +10,7 @@ use crate::{
     middleware::Middleware,
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
-    scheduler::{CrawlScheduler, ScheduledRequest, SchedulerPoll},
+    scheduler::{AdmittedRequest, CrawlScheduler, SchedulerPoll},
     stats::CrawlStats,
     store::ItemStore,
 };
@@ -20,10 +20,8 @@ use super::{
     budget::CrawlBudgets,
     builder::CrawlEngine,
     erased::ErasedSpider,
-    setup::{
-        FetcherArgs, build_http_client, build_raw_fetcher, build_robots_cache, wrap_with_cache,
-    },
-    task::{RequestTaskOutput, TaskContext, process_request_once, skip_reason},
+    setup::{EngineFetch, FetcherArgs, build_fetcher},
+    task::{RequestTaskFailure, RequestTaskOutput, TaskContext, process_request_once, skip_reason},
 };
 
 impl CrawlEngine {
@@ -51,6 +49,7 @@ impl CrawlEngine {
         let politeness_policy = self.politeness_policy;
         let fingerprint_policy = self.fingerprint_policy;
         let stats_checkpoint = self.stats_checkpoint;
+        let managed_wake = Arc::new(tokio::sync::Notify::new());
 
         let spider_entries: Vec<(Arc<dyn ErasedSpider>, Arc<CrawlScheduler>)> = self
             .spiders
@@ -58,8 +57,12 @@ impl CrawlEngine {
             .map(|sp| {
                 let frontier: Arc<dyn Frontier> = Arc::new(MemoryFrontier::new(self.max_urls));
                 let scheduler = Arc::new(
-                    CrawlScheduler::from_arc(frontier, politeness_policy.clone())
-                        .with_fingerprint_policy(fingerprint_policy.clone()),
+                    CrawlScheduler::from_arc_with_managed_wake(
+                        frontier,
+                        politeness_policy.clone(),
+                        managed_wake.clone(),
+                    )
+                    .with_fingerprint_policy(fingerprint_policy.clone()),
                 );
                 (sp, scheduler)
             })
@@ -87,10 +90,17 @@ impl CrawlEngine {
         )
         .with_response_read_timeout(self.response_read_timeout)
         .with_max_response_bytes(self.max_response_bytes);
-        let client = build_http_client(&client_policy, self.http_client_builder)?;
-        let fetcher = build_raw_fetcher(FetcherArgs {
+        let EngineFetch {
+            fetcher,
+            client,
+            robots_cache,
+        } = build_fetcher(FetcherArgs {
             fetcher_override: self.fetcher_override,
-            client: client.clone(),
+            customize: self.http_client_builder,
+            respect_robots: self.respect_robots,
+            robots_ttl: self.robots_ttl,
+            cache_dir: self.cache_dir,
+            cache_ttl: self.cache_ttl,
             client_policy,
             concurrency,
             #[cfg(feature = "stealth")]
@@ -101,8 +111,6 @@ impl CrawlEngine {
             browser_fallback: self.browser_fallback,
         })
         .await?;
-        let fetcher = wrap_with_cache(fetcher, self.cache_dir, self.cache_ttl)?;
-        let robots_cache = build_robots_cache(self.respect_robots, self.robots_ttl);
 
         for (spider, _) in &spider_entries {
             spider.open().await?;
@@ -192,12 +200,7 @@ impl CrawlEngine {
             }
         }
 
-        type MultiTaskResult = (
-            usize,
-            ScheduledRequest,
-            Result<RequestTaskOutput, KumoError>,
-        );
-        let mut join_set: JoinSet<MultiTaskResult> = JoinSet::new();
+        let mut join_set: JoinSet<Result<RequestTaskOutput, RequestTaskFailure>> = JoinSet::new();
         let mut task_context = HashMap::new();
 
         let shutdown = async {
@@ -235,10 +238,9 @@ impl CrawlEngine {
                             continue;
                         }
                         let (spider, scheduler) = &spider_entries[idx];
-                        match scheduler.poll_ready().await? {
-                            SchedulerPoll::Ready(queued) => {
-                                let scheduled = *queued;
-                                let queued = scheduled.queued.clone();
+                        match scheduler.poll_ready(fetcher.is_managed()).await? {
+                            SchedulerPoll::Ready(mut admitted) => {
+                                let queued = admitted.scheduled.queued().clone();
                                 if let Some(ref cache) = robots_cache
                                     && !cache.is_request_allowed(&client, queued.request()).await
                                 {
@@ -271,8 +273,8 @@ impl CrawlEngine {
                                         Some(idx),
                                         queued.request.stats_domain(),
                                     );
-                                    scheduler.finish(&queued).await;
-                                    scheduler.ack(&scheduled).await?;
+                                    admitted.admission.finish();
+                                    scheduler.ack(&admitted.scheduled).await?;
                                     continue;
                                 }
                                 if let Some(ref cache) = robots_cache
@@ -290,19 +292,15 @@ impl CrawlEngine {
                                     middleware: middleware.clone(),
                                     pipelines: pipelines.clone(),
                                     fetcher: fetcher.clone(),
+                                    managed_admission: admitted.admission.take_managed(),
+                                    lease_expiry: admitted.scheduled.expires_at(),
                                     observer: observer.clone(),
                                     stream_cancelled: None,
                                 };
-                                let task_scheduled = scheduled.clone();
                                 let task_id = join_set
-                                    .spawn(async move {
-                                        let result =
-                                            process_request_once(&task_scheduled.queued, &ctx)
-                                                .await;
-                                        (idx, task_scheduled, result)
-                                    })
+                                    .spawn(async move { process_request_once(&queued, ctx).await })
                                     .id();
-                                task_context.insert(task_id, (idx, scheduled));
+                                task_context.insert(task_id, (idx, *admitted));
                                 fill_cursor = idx + 1;
                                 any_popped = true;
                                 break;
@@ -348,7 +346,19 @@ impl CrawlEngine {
                     }
                     break;
                 }
-                tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))).await;
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        for stats in &mut stats_vec {
+                            if stats.stop_reason.is_none() {
+                                stats.interrupted = true;
+                                stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+                            }
+                        }
+                        break;
+                    }
+                    _ = managed_wake.notified(), if fetcher.is_managed() => {}
+                    _ = tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))) => {}
+                }
                 continue;
             }
 
@@ -358,6 +368,10 @@ impl CrawlEngine {
             tokio::pin!(scheduler_sleep);
 
             tokio::select! {
+                _ = managed_wake.notified(),
+                    if fetcher.is_managed() && !shutting_down && join_set.len() < concurrency => {
+                    continue;
+                }
                 _ = &mut scheduler_sleep, if next_wake.is_some() => {
                     continue;
                 }
@@ -372,11 +386,13 @@ impl CrawlEngine {
                 }
                 result = join_set.join_next_with_id() => {
                     match result {
-                        Some(Ok((task_id, (spider_idx, scheduled, Ok(output))))) => {
-                            task_context.remove(&task_id);
-                            let queued = scheduled.queued.clone();
+                        Some(Ok((task_id, Ok(output)))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id)
+                                .expect("joined request tracked before polling");
+                            let queued = scheduled.queued();
                             let (_, scheduler) = &spider_entries[spider_idx];
-                            scheduler.finish(&queued).await;
+                            admission.finish();
                             let stats = &mut stats_vec[spider_idx];
                             stats.record_completed(queued.request.stats_domain());
                             stats.pages_crawled += 1;
@@ -478,11 +494,30 @@ impl CrawlEngine {
                             }
                             scheduler.ack(&scheduled).await?;
                         }
-                        Some(Ok((task_id, (spider_idx, scheduled, Err(e))))) => {
-                            task_context.remove(&task_id);
-                            let queued = scheduled.queued.clone();
+                        Some(Ok((task_id, Err(RequestTaskFailure::Skipped(reason))))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id).expect("joined request tracked before polling");
+                            admission.finish();
+                            if reason == crate::events::RequestSkipReason::RobotsTxt {
+                                stats_vec[spider_idx].record_robots_blocked(scheduled.queued().request.stats_domain());
+                            }
+                            spider_entries[spider_idx].1.ack(&scheduled).await?;
+                        }
+                        Some(Ok((task_id, Err(RequestTaskFailure::Deferred(recovery))))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id).expect("joined request tracked before polling");
+                            admission.finish();
+                            let scheduler = &spider_entries[spider_idx].1;
+                            scheduler.defer(&scheduled, recovery.delay(), recovery.reason());
+                            scheduler.return_deferred(&scheduled).await?;
+                        }
+                        Some(Ok((task_id, Err(RequestTaskFailure::Error(e))))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id)
+                                .expect("joined request tracked before polling");
+                            let queued = scheduled.queued();
                             let (_, scheduler) = &spider_entries[spider_idx];
-                            scheduler.finish(&queued).await;
+                            admission.finish();
                             let url = queued.request.url();
                             if e.kind() == crate::error::KumoErrorKind::Hook {
                                 scheduler.release(&scheduled).await?;
@@ -605,7 +640,7 @@ impl CrawlEngine {
                                     return Err(e);
                                 }
                                 ErrorPolicy::Retry(max)
-                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge
+                                    if retry_policy.allows_spider_retry(&e)
                                         && queued.retry_count < max =>
                                 {
                                     observer
@@ -659,7 +694,7 @@ impl CrawlEngine {
                                     }
                                 }
                                 ErrorPolicy::Retry(_)
-                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge =>
+                                    if retry_policy.allows_spider_retry(&e) =>
                                 {
                                     if !retry_exhausted_recorded {
                                         stats_vec[spider_idx].record_retry_exhausted(domain);
@@ -714,29 +749,32 @@ impl CrawlEngine {
                             }
                         }
                         Some(Err(join_err)) => {
-                            if let Some((spider_idx, queued)) = task_context.remove(&join_err.id()) {
+                            if let Some((spider_idx, AdmittedRequest { scheduled, admission })) =
+                                task_context.remove(&join_err.id())
+                            {
                                 let (_, scheduler) = &spider_entries[spider_idx];
-                                scheduler.finish(&queued.queued).await;
+                                admission.finish();
                                 scheduler
-                                    .dead_letter(&queued, crate::frontier::DeadLetterReason::Failed)
+                                    .dead_letter(&scheduled, crate::frontier::DeadLetterReason::Failed)
                                     .await?;
+                                let queued = scheduled.queued();
                                 let (spider, _) = &spider_entries[spider_idx];
                                 stats_vec[spider_idx]
-                                    .record_error(queued.queued.request.stats_domain());
+                                    .record_error(queued.request.stats_domain());
                                 #[cfg(feature = "otel")]
                                 crate::otel::record_request_failed(
                                     spider.name(),
                                     Some(spider_idx),
-                                    queued.queued.request.stats_domain(),
+                                    queued.request.stats_domain(),
                                     "task_panic",
                                 );
                                 observer
                                     .notify_with(|| crate::events::CrawlEvent::TaskPanicked {
                                         spider: spider.name().to_string(),
                                         spider_index: Some(spider_idx),
-                                        domain: Some(queued.queued.request.stats_domain().to_string()),
-                                        url: Some(queued.queued.request.url().to_string()),
-                                        depth: Some(queued.queued.depth),
+                                        domain: Some(queued.request.stats_domain().to_string()),
+                                        url: Some(queued.request.url().to_string()),
+                                        depth: Some(queued.depth),
                                     })
                                     .await?;
                                 budgets.mark_if_reached(&mut stats_vec[spider_idx], start);

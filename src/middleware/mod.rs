@@ -73,7 +73,8 @@ impl RotationStrategy {
 /// A fetch-time HTTP request, passed through middleware before fetching.
 pub struct FetchRequest {
     url: String,
-    proxy_assignment_id: Option<u64>,
+    proxy_assignment: Option<proxy::ProxyAssignmentGuard>,
+    managed_identity: Option<String>,
     pub method: Method,
     pub headers: HeaderMap,
     pub body: Option<Vec<u8>>,
@@ -87,7 +88,8 @@ impl FetchRequest {
     pub fn new(url: impl Into<String>, depth: usize) -> Self {
         Self {
             url: url.into(),
-            proxy_assignment_id: None,
+            proxy_assignment: None,
+            managed_identity: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
@@ -101,12 +103,41 @@ impl FetchRequest {
         &self.url
     }
 
-    pub(super) fn proxy_assignment_id(&self) -> Option<u64> {
-        self.proxy_assignment_id
+    fn proxy_assignment(&self) -> Option<&proxy::ProxyAssignmentGuard> {
+        self.proxy_assignment.as_ref()
     }
 
-    pub(super) fn set_proxy_assignment_id(&mut self, id: Option<u64>) {
-        self.proxy_assignment_id = id;
+    fn set_proxy_assignment(&mut self, assignment: Option<proxy::ProxyAssignmentGuard>) {
+        self.proxy_assignment = assignment;
+    }
+
+    pub(crate) fn set_managed_identity(&mut self, original_url: &str) {
+        if self.managed_identity.is_none() {
+            self.managed_identity = Some(original_url.to_owned());
+            if let Some(assignment) = &self.proxy_assignment {
+                assignment.disable_url_matching();
+            }
+        }
+    }
+
+    pub(crate) fn managed_identity(&self) -> Option<&str> {
+        self.managed_identity.as_deref()
+    }
+
+    pub(crate) fn validate_proxy_assignment(&mut self) {
+        if self
+            .proxy_assignment
+            .as_ref()
+            .is_some_and(|assignment| !assignment.is_for(self.proxy.as_deref()))
+        {
+            self.proxy_assignment = None;
+        }
+    }
+
+    pub(crate) fn restore_managed_identity(&mut self) {
+        if let Some(url) = &self.managed_identity {
+            self.url.clone_from(url);
+        }
     }
 
     /// Mutable access to headers before the request is fetched.
@@ -123,7 +154,8 @@ impl FetchRequest {
     pub(crate) fn from_crawl_request(request: &crate::request::CrawlRequest, depth: usize) -> Self {
         Self {
             url: request.url().to_string(),
-            proxy_assignment_id: None,
+            proxy_assignment: None,
+            managed_identity: None,
             method: request.method_ref().clone(),
             headers: request.headers().clone(),
             body: request.body_bytes().map(ToOwned::to_owned),

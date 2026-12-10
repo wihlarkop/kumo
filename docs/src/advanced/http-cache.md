@@ -1,6 +1,13 @@
 # HTTP Cache
 
-kumo can cache HTTP responses to disk, skipping real network requests when the same URL is fetched again. Useful during development to avoid hammering sites while iterating on `parse()` logic.
+The engine's managed standard HTTP and per-request proxy path bypasses the
+disk cache, including when `.http_cache(...)` is configured. The legacy
+format lacks a verifiable redirect policy history and the representation
+needed to replay the effective URL and headers. Managed HTTP reads and
+writes none of those entries.
+
+Opaque backends and direct uses of `CachingFetcher` retain the legacy cache.
+This can skip repeated network fetches during development.
 
 ## Usage
 

@@ -1,62 +1,132 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use rand::Rng;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
 use crate::{
-    frontier::{DeadLetterReason, Frontier, FrontierLeaseId},
+    frontier::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId},
     request::{CrawlRequest, FrontierRequest},
 };
 
 use super::{fingerprint::FingerprintPolicy, policy::PolitenessPolicy};
 
-#[derive(Debug, Default)]
+const MANAGED_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
 struct DomainState {
     in_flight: usize,
     next_available_at: Option<Instant>,
     robots_delay: Option<Duration>,
+    managed: Option<ManagedHost>,
+}
+
+struct DomainAdmissions {
+    policy: PolitenessPolicy,
+    domains: Mutex<HashMap<String, DomainState>>,
+    managed_wake: Arc<Notify>,
+    managed_revision: AtomicU64,
 }
 
 pub struct CrawlScheduler {
     frontier: Arc<dyn Frontier>,
-    policy: PolitenessPolicy,
     fingerprint_policy: FingerprintPolicy,
-    domains: Mutex<HashMap<String, DomainState>>,
+    admissions: Arc<DomainAdmissions>,
+    deferrals: Mutex<Deferrals>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ScheduledRequest {
-    pub(crate) queued: FrontierRequest,
-    pub(crate) lease_id: Option<FrontierLeaseId>,
+/// Owns one hostname reservation. Explicit finish applies the usual cooldown.
+/// Dropping an abandoned reservation only returns in-flight capacity.
+pub(crate) struct AdmissionTicket {
+    reservation: Option<(Arc<DomainAdmissions>, String)>,
+}
+
+impl AdmissionTicket {
+    pub(crate) fn finish(mut self) {
+        if let Some((admissions, domain)) = self.reservation.take() {
+            admissions.finish(&domain);
+        }
+    }
+}
+
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        if let Some((admissions, domain)) = &self.reservation {
+            let mut domains = admissions.domains.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = domains.get_mut(domain) {
+                state.in_flight = state.in_flight.saturating_sub(1);
+            }
+        }
+    }
+}
+
+pub(crate) enum ScheduledRequest {
+    // Keep the backend's actual optional expiry alongside its lease ID and request.
+    Leased(FrontierLease),
+    Unleased(FrontierRequest),
 }
 
 impl ScheduledRequest {
-    pub(crate) fn new(queued: FrontierRequest, lease_id: Option<FrontierLeaseId>) -> Self {
-        Self { queued, lease_id }
+    pub(crate) fn queued(&self) -> &FrontierRequest {
+        match self {
+            Self::Leased(lease) => lease.request(),
+            Self::Unleased(queued) => queued,
+        }
     }
 
-    pub(crate) fn lease_id(&self) -> Option<&FrontierLeaseId> {
-        self.lease_id.as_ref()
+    pub(crate) fn expires_at(&self) -> Option<SystemTime> {
+        match self {
+            Self::Leased(lease) => lease.expires_at(),
+            Self::Unleased(_) => None,
+        }
+    }
+
+    fn lease_id(&self) -> Option<&FrontierLeaseId> {
+        match self {
+            Self::Leased(lease) => Some(lease.id()),
+            Self::Unleased(_) => None,
+        }
     }
 
     fn into_request(self) -> FrontierRequest {
-        self.queued
+        match self {
+            Self::Leased(lease) => lease.into_request(),
+            Self::Unleased(queued) => queued,
+        }
+    }
+}
+
+pub(crate) struct AdmittedRequest {
+    pub(crate) scheduled: ScheduledRequest,
+    pub(crate) admission: InitialAdmission,
+}
+
+impl AdmittedRequest {
+    fn into_legacy_request(mut self) -> FrontierRequest {
+        // Public polling hands the reservation to the caller's matching finish call.
+        if let InitialAdmission::Legacy(admission) = &mut self.admission {
+            admission.reservation = None;
+        }
+        self.scheduled.into_request()
     }
 }
 
 pub(crate) enum SchedulerPoll {
-    Ready(Box<ScheduledRequest>),
+    Ready(Box<AdmittedRequest>),
     Pending(Duration),
     Empty,
 }
 
 enum CandidateState {
-    Ready,
+    Ready(InitialAdmission),
     Pending(Duration),
+    HostPending(Duration),
 }
 
 enum CandidateCleanup {
@@ -96,11 +166,24 @@ impl CrawlScheduler {
     }
 
     pub fn from_arc(frontier: Arc<dyn Frontier>, policy: PolitenessPolicy) -> Self {
+        Self::from_arc_with_managed_wake(frontier, policy, Arc::new(Notify::new()))
+    }
+
+    pub(crate) fn from_arc_with_managed_wake(
+        frontier: Arc<dyn Frontier>,
+        policy: PolitenessPolicy,
+        managed_wake: Arc<Notify>,
+    ) -> Self {
         Self {
             frontier,
-            policy,
             fingerprint_policy: FingerprintPolicy::default(),
-            domains: Mutex::new(HashMap::new()),
+            admissions: Arc::new(DomainAdmissions {
+                policy,
+                domains: Mutex::new(HashMap::new()),
+                managed_wake,
+                managed_revision: AtomicU64::new(0),
+            }),
+            deferrals: Mutex::new(Deferrals::default()),
         }
     }
 
@@ -110,13 +193,25 @@ impl CrawlScheduler {
     }
 
     pub async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        self.frontier
+        let pushed = self
+            .frontier
             .push_request(self.apply_fingerprint(request), depth)
-            .await
+            .await;
+        if pushed {
+            self.deferrals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_after = None;
+        }
+        pushed
     }
 
     pub async fn push_request_force(&self, queued: FrontierRequest) {
         self.frontier.push_request_force(queued).await;
+        self.deferrals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_after = None;
     }
 
     pub async fn is_empty(&self) -> bool {
@@ -139,8 +234,8 @@ impl CrawlScheduler {
     }
 
     pub async fn try_next_ready(&self) -> Option<FrontierRequest> {
-        match self.poll_next().await {
-            Ok(SchedulerPoll::Ready(scheduled)) => Some(scheduled.into_request()),
+        match self.poll_next(false).await {
+            Ok(SchedulerPoll::Ready(admitted)) => Some(admitted.into_legacy_request()),
             Ok(SchedulerPoll::Pending(_) | SchedulerPoll::Empty) => None,
             Err(err) => {
                 tracing::error!(
@@ -155,14 +250,58 @@ impl CrawlScheduler {
         }
     }
 
-    pub(crate) async fn poll_ready(&self) -> Result<SchedulerPoll, crate::error::KumoError> {
-        self.poll_next().await
+    pub(crate) async fn poll_ready(
+        &self,
+        managed: bool,
+    ) -> Result<SchedulerPoll, crate::error::KumoError> {
+        self.poll_next(managed).await
+    }
+
+    pub(crate) fn managed_wake(&self) -> &Notify {
+        &self.admissions.managed_wake
+    }
+
+    pub(crate) fn defer(
+        &self,
+        scheduled: &ScheduledRequest,
+        delay: Duration,
+        reason: &'static str,
+    ) {
+        tracing::debug!(target: crate::logging::target::CRAWL, event = "scheduler.request_deferred",
+            reason, delay_ms = delay.as_millis(), "managed request deferred");
+        self.deferrals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scheduled.queued().request().url(), delay);
+    }
+
+    pub(crate) async fn return_deferred(
+        &self,
+        scheduled: &ScheduledRequest,
+    ) -> Result<bool, crate::error::KumoError> {
+        if scheduled
+            .expires_at()
+            .is_some_and(|expiry| expiry <= SystemTime::now())
+        {
+            // The frontier owns recovery once the backend expiry has passed.
+            self.frontier.check_health().await?;
+            return Ok(false);
+        }
+        if scheduled.lease_id().is_some() {
+            self.release(scheduled).await?;
+        } else {
+            self.frontier
+                .push_request_force(scheduled.queued().clone())
+                .await;
+        }
+        self.frontier.check_health().await?;
+        Ok(true)
     }
 
     pub async fn next_ready(&self) -> Option<FrontierRequest> {
         loop {
-            match self.poll_next().await {
-                Ok(SchedulerPoll::Ready(scheduled)) => return Some(scheduled.into_request()),
+            match self.poll_next(false).await {
+                Ok(SchedulerPoll::Ready(admitted)) => return Some(admitted.into_legacy_request()),
                 Ok(SchedulerPoll::Pending(wait)) => tokio::time::sleep(wait).await,
                 Ok(SchedulerPoll::Empty) => return None,
                 Err(err) => {
@@ -180,22 +319,8 @@ impl CrawlScheduler {
     }
 
     pub async fn finish(&self, queued: &FrontierRequest) {
-        let Some(domain) = queued.request().domain_key() else {
-            return;
-        };
-
-        let mut domains = self.domains.lock().await;
-        let state = domain_state_mut(&mut domains, domain);
-        state.in_flight = state.in_flight.saturating_sub(1);
-        let policy_delay = self.policy.policy_for(domain).delay();
-        let robots_delay = if self.policy.respects_robots_crawl_delay() {
-            state.robots_delay
-        } else {
-            None
-        };
-        if let Some(delay) = [policy_delay, robots_delay].into_iter().flatten().max() {
-            let delay = delay_with_jitter(delay, self.policy.jitter_range());
-            state.next_available_at = Some(Instant::now() + delay);
+        if let Some(domain) = queued.request().domain_key() {
+            self.admissions.finish(domain);
         }
     }
 
@@ -245,13 +370,33 @@ impl CrawlScheduler {
             return;
         };
 
-        let mut domains = self.domains.lock().await;
+        let mut domains = self
+            .admissions
+            .domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = domain_state_mut(&mut domains, domain);
         state.robots_delay = Some(delay);
     }
 
-    async fn poll_next(&self) -> Result<SchedulerPoll, crate::error::KumoError> {
+    async fn poll_next(&self, managed: bool) -> Result<SchedulerPoll, crate::error::KumoError> {
         self.frontier.check_health().await?;
+        let managed_revision = managed.then(|| self.admissions.managed_revision());
+        if let Some(revision) = managed_revision {
+            let scan_after = self
+                .deferrals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_after;
+            if let Some(scan) = scan_after
+                && scan.host_revision.is_none_or(|cached| cached == revision)
+            {
+                let wait = scan.delay.remaining(Instant::now());
+                if !wait.is_zero() {
+                    return Ok(SchedulerPoll::Pending(wait));
+                }
+            }
+        }
 
         let queued_len = self.frontier.len().await;
         self.frontier.check_health().await?;
@@ -264,6 +409,7 @@ impl CrawlScheduler {
 
         let mut deferred = Vec::new();
         let mut shortest_wait: Option<Duration> = None;
+        let mut host_pending = false;
 
         for _ in 0..queued_len {
             let scheduled = match self.next_candidate().await {
@@ -283,26 +429,50 @@ impl CrawlScheduler {
                 }
             };
 
-            match self.classify_candidate(&scheduled.queued).await {
-                CandidateState::Ready => {
+            let wait = match self.classify_candidate(scheduled.queued(), managed) {
+                CandidateState::Ready(admission) => {
                     if let Err(primary_err) = self.requeue_deferred_healthy(deferred).await {
-                        self.rollback_domain_in_flight(&scheduled.queued).await;
+                        drop(admission);
                         self.cleanup_candidate_once(scheduled, "ready_after_deferred_error")
                             .await;
                         return Err(primary_err);
                     }
-                    return Ok(SchedulerPoll::Ready(Box::new(scheduled)));
+                    return Ok(SchedulerPoll::Ready(Box::new(AdmittedRequest {
+                        scheduled,
+                        admission,
+                    })));
                 }
-                CandidateState::Pending(wait) => {
-                    shortest_wait = Some(shortest_wait.map_or(wait, |current| current.min(wait)));
-                    deferred.push(scheduled);
+                CandidateState::Pending(wait) => wait,
+                CandidateState::HostPending(wait) => {
+                    host_pending = true;
+                    wait
                 }
-            }
+            };
+            shortest_wait = Some(shortest_wait.map_or(wait, |current| current.min(wait)));
+            deferred.push(scheduled);
         }
 
         self.requeue_deferred_healthy(deferred).await?;
 
         if let Some(wait) = shortest_wait {
+            let wait = if managed {
+                // Avoid cycling through leased deferred work on each unrelated join.
+                // Periodic rescans leave room for other frontier workers to enqueue.
+                let wait = wait.min(MANAGED_RESCAN_INTERVAL);
+                // Use the revision from before the scan so a readiness change
+                // during frontier I/O can invalidate this result immediately.
+                let scan = ScanDelay {
+                    delay: Delay::new(Instant::now(), wait),
+                    host_revision: managed_revision.filter(|_| host_pending),
+                };
+                self.deferrals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scan_after = Some(scan);
+                wait
+            } else {
+                wait
+            };
             Ok(SchedulerPoll::Pending(wait))
         } else {
             let delay = self.frontier.next_ready_delay().await;
@@ -321,8 +491,7 @@ impl CrawlScheduler {
                 self.frontier.check_health().await?;
                 return Ok(None);
             };
-            let lease_id = lease.id().clone();
-            let scheduled = ScheduledRequest::new(lease.into_request(), Some(lease_id));
+            let scheduled = ScheduledRequest::Leased(lease);
             if let Err(primary_err) = self.frontier.check_health().await {
                 self.cleanup_candidate_once(scheduled, "late_health_leased")
                     .await;
@@ -336,24 +505,13 @@ impl CrawlScheduler {
             };
             if let Err(primary_err) = self.frontier.check_health().await {
                 self.cleanup_candidate_once(
-                    ScheduledRequest::new(queued, None),
+                    ScheduledRequest::Unleased(queued),
                     "late_health_non_leased",
                 )
                 .await;
                 return Err(primary_err);
             }
-            Ok(Some(ScheduledRequest::new(queued, None)))
-        }
-    }
-
-    async fn rollback_domain_in_flight(&self, queued: &FrontierRequest) {
-        let Some(domain) = queued.request().domain_key() else {
-            return;
-        };
-
-        let mut domains = self.domains.lock().await;
-        if let Some(state) = domains.get_mut(domain) {
-            state.in_flight = state.in_flight.saturating_sub(1);
+            Ok(Some(ScheduledRequest::Unleased(queued)))
         }
     }
 
@@ -369,7 +527,9 @@ impl CrawlScheduler {
                 Err(err) => CandidateCleanup::ReleaseFailed(err),
             }
         } else {
-            self.frontier.push_request_force(scheduled.queued).await;
+            self.frontier
+                .push_request_force(scheduled.into_request())
+                .await;
             match self.frontier.check_health().await {
                 Ok(()) => CandidateCleanup::NonLeasedRequeuedClean,
                 Err(err) => CandidateCleanup::NonLeasedHealthStillLatched(err),
@@ -455,35 +615,31 @@ impl CrawlScheduler {
         self.frontier.check_health().await
     }
 
-    async fn classify_candidate(&self, queued: &FrontierRequest) -> CandidateState {
+    fn classify_candidate(&self, queued: &FrontierRequest, managed: bool) -> CandidateState {
         if let Some(scheduled_at) = queued.scheduled_at()
             && let Ok(wait) = scheduled_at.duration_since(std::time::SystemTime::now())
         {
             return CandidateState::Pending(wait);
         }
 
-        let Some(domain) = queued.request().domain_key() else {
-            return CandidateState::Ready;
-        };
-
-        let mut domains = self.domains.lock().await;
-        let state = domain_state_mut(&mut domains, domain);
-        let domain_policy = self.policy.policy_for(domain);
-
-        if state.in_flight >= domain_policy.concurrency() {
-            CandidateState::Pending(Duration::from_millis(10))
-        } else if let Some(next) = state.next_available_at {
-            match next.checked_duration_since(Instant::now()) {
-                Some(wait) => CandidateState::Pending(wait),
-                None => {
-                    state.in_flight += 1;
-                    CandidateState::Ready
-                }
-            }
-        } else {
-            state.in_flight += 1;
-            CandidateState::Ready
+        if managed {
+            let wait = self
+                .deferrals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remaining(queued.request().url());
+            return wait.map_or_else(
+                || {
+                    self.admissions
+                        .try_admit_managed(queued.request().domain_key())
+                },
+                CandidateState::Pending,
+            );
         }
+        let Some(domain) = queued.request().domain_key() else {
+            return CandidateState::Ready(InitialAdmission::None);
+        };
+        self.admissions.try_admit(domain)
     }
 
     fn apply_fingerprint(&self, request: CrawlRequest) -> CrawlRequest {
@@ -496,6 +652,396 @@ impl CrawlScheduler {
             .and_then(|url| self.fingerprint_policy.fingerprint_parsed(url).ok())
             .unwrap_or_else(|| request.url().to_string());
         request.with_dedup_key(key)
+    }
+}
+
+impl DomainAdmissions {
+    fn managed_revision(&self) -> u64 {
+        self.managed_revision.load(Ordering::Acquire)
+    }
+
+    fn wake_managed(&self) {
+        self.managed_revision.fetch_add(1, Ordering::Release);
+        self.managed_wake.notify_one();
+    }
+
+    fn try_admit_managed(self: &Arc<Self>, domain: Option<&str>) -> CandidateState {
+        if let Some(domain) = domain {
+            let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+            let state = domain_state_mut(&mut domains, domain);
+            let host = state.managed.get_or_insert_with(ManagedHost::default);
+            if host.preparing > 0 || state.in_flight >= self.policy.policy_for(domain).concurrency()
+            {
+                return CandidateState::HostPending(MANAGED_RESCAN_INTERVAL);
+            }
+            let wait = host.wait(Duration::ZERO, Instant::now());
+            if !wait.is_zero() {
+                return CandidateState::HostPending(wait);
+            }
+            // Only one unresolved initial candidate per hostname. Active sends
+            // can still fill the configured host capacity when there is no delay.
+            host.preparing += 1;
+        }
+        CandidateState::Ready(InitialAdmission::Managed(ManagedAdmission {
+            admissions: self.clone(),
+            initial_domain: domain.map(str::to_owned),
+        }))
+    }
+
+    fn finish_preparing(&self, domain: &str) {
+        let ready = {
+            let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+            let state = domain_state_mut(&mut domains, domain);
+            let host = state.managed.as_mut().expect("managed host exists");
+            host.preparing -= 1;
+            host.preparing == 0 && state.in_flight < self.policy.policy_for(domain).concurrency()
+        };
+        if ready {
+            self.wake_managed();
+        }
+    }
+
+    fn try_admit(self: &Arc<Self>, domain: &str) -> CandidateState {
+        let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+        let state = domain_state_mut(&mut domains, domain);
+        if state.in_flight >= self.policy.policy_for(domain).concurrency() {
+            return CandidateState::Pending(Duration::from_millis(10));
+        }
+        if let Some(wait) = state
+            .next_available_at
+            .and_then(|next| next.checked_duration_since(Instant::now()))
+        {
+            return CandidateState::Pending(wait);
+        }
+
+        state.in_flight += 1;
+        CandidateState::Ready(InitialAdmission::Legacy(AdmissionTicket {
+            reservation: Some((Arc::clone(self), domain.to_owned())),
+        }))
+    }
+
+    fn finish(&self, domain: &str) {
+        let mut domains = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+        let state = domain_state_mut(&mut domains, domain);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        let policy_delay = self.policy.policy_for(domain).delay();
+        let robots_delay = if self.policy.respects_robots_crawl_delay() {
+            state.robots_delay
+        } else {
+            None
+        };
+        if let Some(delay) = [policy_delay, robots_delay].into_iter().flatten().max() {
+            let delay = delay_with_jitter(delay, self.policy.jitter_range());
+            state.next_available_at = Some(Instant::now() + delay);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Delay {
+    start: Instant,
+    duration: Duration,
+}
+
+impl Delay {
+    fn new(start: Instant, duration: Duration) -> Self {
+        Self { start, duration }
+    }
+
+    fn remaining(self, now: Instant) -> Duration {
+        self.duration
+            .saturating_sub(now.saturating_duration_since(self.start))
+    }
+
+    fn extend(slot: &mut Option<Self>, now: Instant, duration: Duration) {
+        if slot.is_none_or(|previous| previous.remaining(now) < duration) {
+            *slot = Some(Self::new(now, duration));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanDelay {
+    delay: Delay,
+    host_revision: Option<u64>,
+}
+
+#[derive(Default)]
+struct Deferrals {
+    requests: HashMap<String, Delay>,
+    overflow: Option<Delay>,
+    scan_after: Option<ScanDelay>,
+}
+
+impl Deferrals {
+    fn insert(&mut self, url: &str, delay: Duration) {
+        const MAX_DEFERRED_REQUESTS: usize = 4096;
+        let now = Instant::now();
+        if let Some(existing) = self.requests.get_mut(url) {
+            if existing.remaining(now) < delay {
+                *existing = Delay::new(now, delay);
+            }
+            return;
+        }
+        if self.requests.len() >= MAX_DEFERRED_REQUESTS {
+            self.requests.retain(|_, due| !due.remaining(now).is_zero());
+        }
+        if self.requests.len() < MAX_DEFERRED_REQUESTS {
+            self.requests.insert(url.to_owned(), Delay::new(now, delay));
+        } else {
+            // Fall back to a spider-wide pause rather than evict a live delay.
+            Delay::extend(&mut self.overflow, now, delay);
+        }
+    }
+
+    fn remaining(&mut self, url: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let request = self
+            .requests
+            .get(url)
+            .map_or(Duration::ZERO, |due| due.remaining(now));
+        if request.is_zero() {
+            self.requests.remove(url);
+        }
+        let overflow = self
+            .overflow
+            .map_or(Duration::ZERO, |due| due.remaining(now));
+        let wait = request.max(overflow);
+        (!wait.is_zero()).then_some(wait)
+    }
+}
+
+#[derive(Default)]
+struct ManagedHost {
+    preparing: usize,
+    turn: Arc<AsyncMutex<()>>,
+    changed: Arc<Notify>,
+    last_activity: Option<Instant>,
+    cooldown: Option<Delay>,
+}
+
+impl ManagedHost {
+    fn record_activity(&mut self, delay: Duration) {
+        let now = Instant::now();
+        self.last_activity = Some(now);
+        Delay::extend(&mut self.cooldown, now, delay);
+    }
+
+    fn wait(&self, delay: Duration, now: Instant) -> Duration {
+        let existing = self
+            .cooldown
+            .map_or(Duration::ZERO, |due| due.remaining(now));
+        let current = self
+            .last_activity
+            .map_or(Duration::ZERO, |at| Delay::new(at, delay).remaining(now));
+        existing.max(current)
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum InitialAdmission {
+    #[default]
+    None,
+    Legacy(AdmissionTicket),
+    Managed(ManagedAdmission),
+}
+
+impl InitialAdmission {
+    pub(crate) fn take_managed(&mut self) -> Option<ManagedAdmission> {
+        match self {
+            Self::Managed(_) => {
+                let Self::Managed(admission) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                Some(admission)
+            }
+            Self::None | Self::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if let Self::Legacy(ticket) = self {
+            ticket.finish();
+        }
+    }
+}
+
+/// Holds initial readiness accounting across request middleware. A hop
+/// converts it to destination accounting before awaiting robots or admission.
+pub(crate) struct ManagedAdmission {
+    admissions: Arc<DomainAdmissions>,
+    initial_domain: Option<String>,
+}
+
+impl ManagedAdmission {
+    pub(crate) fn begin_hop<'a>(&'a mut self, domain: &'a str) -> ManagedHop<'a> {
+        let initial = self.initial_domain.take();
+        if initial.as_deref() != Some(domain) {
+            {
+                let mut domains = self
+                    .admissions
+                    .domains
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let host = domain_state_mut(&mut domains, domain)
+                    .managed
+                    .get_or_insert_with(ManagedHost::default);
+                host.preparing += 1;
+            }
+            if let Some(initial) = initial {
+                self.admissions.finish_preparing(&initial);
+            }
+        }
+        ManagedHop {
+            admissions: &self.admissions,
+            domain,
+        }
+    }
+}
+
+impl Drop for ManagedAdmission {
+    fn drop(&mut self) {
+        if let Some(domain) = &self.initial_domain {
+            self.admissions.finish_preparing(domain);
+        }
+    }
+}
+
+pub(crate) struct ManagedHop<'a> {
+    admissions: &'a Arc<DomainAdmissions>,
+    domain: &'a str,
+}
+
+impl ManagedHop<'_> {
+    pub(crate) async fn acquire(&self, robots_delay: Option<Duration>) -> HopPermit {
+        let domain = self.domain;
+        let admissions = self.admissions;
+        let (turn, changed) = {
+            let mut domains = admissions.domains.lock().unwrap_or_else(|e| e.into_inner());
+            let host = domain_state_mut(&mut domains, domain)
+                .managed
+                .as_ref()
+                .expect("managed host exists");
+            (host.turn.clone(), host.changed.clone())
+        };
+        // The FIFO turn is independent of in-flight capacity. Waiters can be
+        // cancelled before admission and never block while holding a permit.
+        let (turn, mut waited) = match turn.clone().try_lock_owned() {
+            Ok(guard) => (guard, false),
+            Err(_) => (turn.lock_owned().await, true),
+        };
+        let policy = admissions.policy.policy_for(domain);
+        let robots_delay = robots_delay.filter(|_| admissions.policy.respects_robots_crawl_delay());
+        let base_delay = policy.delay().into_iter().chain(robots_delay).max();
+        let delay = base_delay.map_or(Duration::ZERO, |base| {
+            delay_with_jitter(base, admissions.policy.jitter_range())
+        });
+
+        loop {
+            let notification = changed.notified();
+            let wait = {
+                let mut domains = admissions.domains.lock().unwrap_or_else(|e| e.into_inner());
+                let state = domain_state_mut(&mut domains, domain);
+                if state.in_flight >= policy.concurrency() {
+                    None
+                } else {
+                    let wait = state
+                        .managed
+                        .as_ref()
+                        .expect("managed host exists")
+                        .wait(delay, Instant::now());
+                    if wait.is_zero() {
+                        state.in_flight += 1;
+                        return HopPermit {
+                            admissions: Arc::clone(admissions),
+                            domain: domain.to_owned(),
+                            changed: changed.clone(),
+                            turn: Some(turn),
+                            delay,
+                            waited,
+                        };
+                    }
+                    Some(wait)
+                }
+            };
+
+            waited = true;
+            match wait {
+                Some(wait) => {
+                    tokio::select! {
+                        _ = notification => {},
+                        _ = tokio::time::sleep(wait.min(Duration::from_secs(3600))) => {},
+                    }
+                }
+                None => notification.await,
+            }
+        }
+    }
+}
+
+impl Drop for ManagedHop<'_> {
+    fn drop(&mut self) {
+        self.admissions.finish_preparing(self.domain);
+    }
+}
+
+pub(crate) struct HopPermit {
+    admissions: Arc<DomainAdmissions>,
+    domain: String,
+    changed: Arc<Notify>,
+    // Until start, the FIFO turn still prevents a successor from overtaking.
+    turn: Option<OwnedMutexGuard<()>>,
+    delay: Duration,
+    pub(crate) waited: bool,
+}
+
+impl HopPermit {
+    pub(crate) fn start(&mut self) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        {
+            let mut domains = self
+                .admissions
+                .domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            domain_state_mut(&mut domains, &self.domain)
+                .managed
+                .as_mut()
+                .expect("managed host exists")
+                .record_activity(self.delay);
+        }
+        drop(turn);
+    }
+}
+
+impl Drop for HopPermit {
+    fn drop(&mut self) {
+        let ready = {
+            let mut domains = self
+                .admissions
+                .domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = domain_state_mut(&mut domains, &self.domain);
+            let was_full = state.in_flight
+                == self
+                    .admissions
+                    .policy
+                    .policy_for(&self.domain)
+                    .concurrency();
+            state.in_flight -= 1;
+            let host = state.managed.as_mut().expect("managed host exists");
+            if self.turn.is_none() {
+                host.record_activity(self.delay);
+            }
+            was_full && host.preparing == 0
+        };
+        self.changed.notify_waiters();
+        if ready {
+            self.admissions.wake_managed();
+        }
     }
 }
 

@@ -11,11 +11,11 @@ description: kumo is an async web crawling and extraction framework for Rust —
 
 **Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
 
-**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply existing scheduling/preflight robots and politeness policies (redirect-hop and backend parity tracked in [#132](https://github.com/wihlarkop/kumo/issues/132)), extract structured, semi-structured, or unstructured data, and write results to files, databases, or cloud object storage.
+**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply scheduling and robots policies, including per-hop checks for engine-managed standard HTTP, extract structured, semi-structured, or unstructured data, and write results to files, databases, or cloud object storage.
 
 ## Capabilities at a Glance
 
-- **Crawling & Politeness:** Tokio `CrawlEngine` (`run()`, `run_all()`, `stream()`), per-domain `PolitenessPolicy`, `robots.txt` with `Crawl-delay`, `RateLimiter`, `AutoThrottle`, `StatusRetry`, `ProxyRotator`, `LinkExtractor`, `SitemapSpider`, Bloom filter dedup, and disk `.http_cache(dir)`.
+- **Crawling & Politeness:** Tokio `CrawlEngine` (`run()`, `run_all()`, `stream()`), per-domain `PolitenessPolicy`, `robots.txt` with `Crawl-delay`, `RateLimiter`, `AutoThrottle`, `StatusRetry`, `ProxyRotator`, `LinkExtractor`, `SitemapSpider`, Bloom filter dedup, and legacy disk `.http_cache(dir)` for eligible opaque fetchers.
 - **Extraction (Structured, Semi-Structured & Unstructured):**
   - *Structured:* `#[derive(Extract)]` (`derive`), JSONPath (`jsonpath`), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama`).
   - *Semi-structured:* CSS selectors (`res.css(...)`) and XPath (`xpath`) for HTML/XML.

@@ -6,9 +6,188 @@ use std::{
 use texting_robots::Robot;
 use tokio::sync::Mutex;
 
-use crate::request::CrawlRequest;
+use crate::{fetch::redirect::send_without_following, request::CrawlRequest};
+use reqwest::StatusCode;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
+const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+const MAX_MANAGED_ROBOTS_BYTES: usize = 512 * 1024;
+const MAX_ROBOTS_REDIRECTS: usize = 5;
+
+pub(crate) enum RobotsDecision {
+    Allow(RobotsApproval),
+    Deny,
+    Defer(Duration),
+}
+
+enum ManagedRules {
+    Rules {
+        robot: Robot,
+        crawl_delay: Option<Duration>,
+    },
+    Missing,
+    Deny,
+    RateLimited(Duration),
+}
+
+struct ManagedEntry {
+    rules: ManagedRules,
+    fetched: Instant,
+    ttl: Duration,
+}
+
+type OriginRules = Arc<Mutex<Option<Arc<ManagedEntry>>>>;
+
+pub(crate) struct RobotsApproval {
+    origin: OriginRules,
+    entry: Arc<ManagedEntry>,
+    pub(crate) crawl_delay: Option<Duration>,
+}
+
+impl RobotsApproval {
+    pub(crate) fn is_current(&self, waited: bool) -> bool {
+        self.origin.try_lock().is_ok_and(|current| {
+            current.as_ref().is_some_and(|entry| {
+                Arc::ptr_eq(entry, &self.entry)
+                    && (!waited || entry.ttl.is_zero() || entry.fetched.elapsed() < entry.ttl)
+            })
+        })
+    }
+}
+
+/// Managed HTTP has a separate cache and a private no-follow robots client.
+/// The origin lock serializes revalidation and is released on cancellation.
+pub(crate) struct ManagedRobots {
+    client: reqwest::Client,
+    user_agent: String,
+    ttl: Duration,
+    origins: Mutex<HashMap<String, OriginRules>>,
+}
+
+impl ManagedRobots {
+    pub(crate) fn new(client: reqwest::Client, user_agent: &str, ttl: Duration) -> Self {
+        Self {
+            client,
+            user_agent: user_agent.to_owned(),
+            ttl,
+            origins: Mutex::default(),
+        }
+    }
+
+    pub(crate) async fn check(&self, url: &url::Url) -> RobotsDecision {
+        let Some(origin) = normalized_robots_origin(url) else {
+            return RobotsDecision::Deny;
+        };
+        let state = self
+            .origins
+            .lock()
+            .await
+            .entry(origin.clone())
+            .or_default()
+            .clone();
+        let mut entry = state.lock().await;
+        if entry
+            .as_ref()
+            .is_none_or(|entry| entry.fetched.elapsed() >= entry.ttl)
+        {
+            let rules = self.retrieve(&origin).await.unwrap_or(ManagedRules::Deny);
+            let ttl = match &rules {
+                ManagedRules::Deny => self.ttl.min(NEGATIVE_TTL),
+                ManagedRules::RateLimited(delay) => *delay,
+                _ => self.ttl,
+            };
+            *entry = Some(Arc::new(ManagedEntry {
+                rules,
+                fetched: Instant::now(),
+                ttl,
+            }));
+        }
+        let entry = entry.as_ref().expect("robots entry populated");
+        let allow = |crawl_delay| {
+            RobotsDecision::Allow(RobotsApproval {
+                origin: state.clone(),
+                entry: entry.clone(),
+                crawl_delay,
+            })
+        };
+        match &entry.rules {
+            ManagedRules::Rules { robot, crawl_delay } if robot.allowed(url.as_str()) => {
+                allow(*crawl_delay)
+            }
+            ManagedRules::Missing => allow(None),
+            ManagedRules::RateLimited(_) => {
+                RobotsDecision::Defer(entry.ttl.saturating_sub(entry.fetched.elapsed()))
+            }
+            ManagedRules::Rules { .. } | ManagedRules::Deny => RobotsDecision::Deny,
+        }
+    }
+
+    async fn retrieve(&self, origin: &str) -> Option<ManagedRules> {
+        let mut url = url::Url::parse(&format!("{origin}/robots.txt")).ok()?;
+        for followed in 0..=MAX_ROBOTS_REDIRECTS {
+            let request = self.client.get(url.clone()).build().ok()?;
+            let (mut response, target) =
+                send_without_following(&self.client, request).await.ok()?;
+            let status = response.status();
+            if let Some(next) = target {
+                if followed == MAX_ROBOTS_REDIRECTS
+                    || normalized_robots_origin(&next).as_deref() != Some(origin)
+                    || !next.username().is_empty()
+                    || next.password().is_some()
+                {
+                    return None;
+                }
+                url = next;
+                continue;
+            }
+            return match status {
+                StatusCode::NOT_FOUND | StatusCode::GONE => Some(ManagedRules::Missing),
+                StatusCode::TOO_MANY_REQUESTS => {
+                    let fallback = self.ttl.min(NEGATIVE_TTL);
+                    let delay = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(crate::middleware::status_retry::parse_retry_after)
+                        .unwrap_or(fallback);
+                    Some(ManagedRules::RateLimited(delay.max(Duration::from_secs(1))))
+                }
+                status if status.is_success() && status != StatusCode::PARTIAL_CONTENT => {
+                    if response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .is_some_and(|value| {
+                            value.to_str().map_or(true, |value| {
+                                let media = value.split(';').next().unwrap_or("").trim();
+                                !media.eq_ignore_ascii_case("text/plain")
+                                    && !media.eq_ignore_ascii_case("application/octet-stream")
+                            })
+                        })
+                    {
+                        return None;
+                    }
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response.chunk().await.ok()? {
+                        if chunk.len() > MAX_MANAGED_ROBOTS_BYTES - bytes.len() {
+                            return None;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    let text = std::str::from_utf8(&bytes)
+                        .ok()?
+                        .trim_start_matches('\u{feff}');
+                    if text.contains('\0') || text.trim_start().starts_with('<') {
+                        return None;
+                    }
+                    let robot = Robot::new(&self.user_agent, text.as_bytes()).ok()?;
+                    let crawl_delay = parse_crawl_delay_for_agent(text, &self.user_agent);
+                    Some(ManagedRules::Rules { robot, crawl_delay })
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+}
 
 #[derive(Clone)]
 struct CacheEntry {
@@ -22,7 +201,7 @@ fn parse_crawl_delay_value(value: &str) -> Option<Duration> {
     if !seconds.is_finite() || seconds < 0.0 {
         return None;
     }
-    Some(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// Parse the best matching `Crawl-delay` value for `user_agent`.
