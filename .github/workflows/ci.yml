@@ -69,6 +69,57 @@ jobs:
       - name: Free disk for heavy feature checks
         if: matrix.features == 'llm'
         run: |
+          ci194_workspace_path="${GITHUB_WORKSPACE:-$PWD}"
+          ci194_target_path="${CARGO_TARGET_DIR:-$ci194_workspace_path/target}"
+          if [ ! -e "$ci194_target_path" ]; then
+            ci194_target_path=$(dirname -- "$ci194_target_path" 2>/dev/null) || ci194_target_path="$ci194_workspace_path"
+          fi
+          ci194_read_free() {
+            local output value
+            if output=$(df -B1 --output=avail "$1" 2>/dev/null); then
+              value=${output##*$'\n'}
+              case "$value" in
+                ''|*[!0-9]*) printf 'unavailable' ;;
+                *) printf '%s' "$value" ;;
+              esac
+            else
+              printf 'unavailable'
+            fi
+          }
+          ci194_device() {
+            local value
+            if value=$(stat -c '%d' -- "$1" 2>/dev/null) && [[ "$value" =~ ^[0-9]+$ ]]; then
+              printf '%s' "$value"
+            else
+              printf 'unavailable'
+            fi
+          }
+          ci194_workspace_initial=$(ci194_read_free "$ci194_workspace_path")
+          ci194_target_initial=$(ci194_read_free "$ci194_target_path")
+          ci194_workspace_device=$(ci194_device "$ci194_workspace_path")
+          ci194_target_device=$(ci194_device "$ci194_target_path")
+          if [ "$ci194_workspace_device" = unavailable ] || [ "$ci194_target_device" = unavailable ]; then
+            ci194_same_fs=unavailable
+          elif [ "$ci194_workspace_device" = "$ci194_target_device" ]; then
+            ci194_same_fs=true
+          else
+            ci194_same_fs=false
+          fi
+          ci194_started=$SECONDS
+          ci194_cleanup_finish() {
+            trap - EXIT INT TERM
+            ci194_status=$1
+            ci194_command_status=$2
+            ci194_interruption=$3
+            ci194_workspace_final=$(ci194_read_free "$ci194_workspace_path")
+            ci194_target_final=$(ci194_read_free "$ci194_target_path")
+            ci194_elapsed=$((SECONDS - ci194_started))
+            printf 'KUMO_CI_METRIC {"step":"llm-cleanup","elapsed_seconds":"%s","command_exit_status":"%s","interruption_status":"%s","workspace_free_bytes_initial":"%s","workspace_free_bytes_final":"%s","target_free_bytes_initial":"%s","target_free_bytes_final":"%s","workspace_target_same_filesystem":"%s","sampling_note":"initial and final filesystem free-space readings; not process-level peak usage"}\n' "$ci194_elapsed" "$ci194_command_status" "$ci194_interruption" "$ci194_workspace_initial" "$ci194_workspace_final" "$ci194_target_initial" "$ci194_target_final" "$ci194_same_fs" || true
+            exit "$ci194_status"
+          }
+          trap 'ci194_cleanup_finish "$?" "$?" none' EXIT
+          trap 'ci194_cleanup_finish 130 unavailable 130' INT
+          trap 'ci194_cleanup_finish 143 unavailable 143' TERM
           df -h
           sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h
@@ -86,19 +137,261 @@ jobs:
       - name: Build
         run: |
           FEATURES=$(echo "${{ matrix.features }}" | tr ' ' ',')
-          if [ -z "$FEATURES" ]; then
-            cargo build
+          if [ "${{ matrix.features }}" = "llm" ]; then
+            ci194_measure() {
+              ci194_label=$1
+              shift
+              ci194_workspace_path="${GITHUB_WORKSPACE:-$PWD}"
+              ci194_target_path="${CARGO_TARGET_DIR:-$ci194_workspace_path/target}"
+              if [ ! -e "$ci194_target_path" ]; then
+                ci194_target_path=$(dirname -- "$ci194_target_path" 2>/dev/null) || ci194_target_path="$ci194_workspace_path"
+              fi
+              ci194_sample_file=""
+              ci194_sampler_pid=""
+              if ci194_sample_file=$(mktemp 2>/dev/null); then :; else ci194_sample_file=""; fi
+              ci194_read_free() {
+                local output value
+                if output=$(df -B1 --output=avail "$1" 2>/dev/null); then
+                  value=${output##*$'\n'}
+                  case "$value" in
+                    ''|*[!0-9]*) printf 'unavailable' ;;
+                    *) printf '%s' "$value" ;;
+                  esac
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_device() {
+                local value
+                if value=$(stat -c '%d' -- "$1" 2>/dev/null) && [[ "$value" =~ ^[0-9]+$ ]]; then
+                  printf '%s' "$value"
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_workspace_device=$(ci194_device "$ci194_workspace_path")
+              ci194_target_device=$(ci194_device "$ci194_target_path")
+              if [ "$ci194_workspace_device" = unavailable ] || [ "$ci194_target_device" = unavailable ]; then
+                ci194_same_fs=unavailable
+              elif [ "$ci194_workspace_device" = "$ci194_target_device" ]; then
+                ci194_same_fs=true
+              else
+                ci194_same_fs=false
+              fi
+              ci194_workspace_initial=$(ci194_read_free "$ci194_workspace_path")
+              ci194_target_initial=$(ci194_read_free "$ci194_target_path")
+              ci194_store_sample() {
+                if [ -n "$ci194_sample_file" ]; then
+                  printf '%s %s\n' "$1" "$2" >> "$ci194_sample_file" 2>/dev/null || true
+                fi
+              }
+              ci194_record_sample() {
+                local workspace_free target_free
+                workspace_free=$(ci194_read_free "$ci194_workspace_path")
+                target_free=$(ci194_read_free "$ci194_target_path")
+                if [ -n "$ci194_sample_file" ]; then
+                  printf '%s %s\n' "$workspace_free" "$target_free" >> "$ci194_sample_file" 2>/dev/null || true
+                fi
+              }
+              ci194_min_sample() {
+                if [ -n "$ci194_sample_file" ] && [ -r "$ci194_sample_file" ]; then
+                  awk -v column="$1" '$column ~ /^[0-9]+$/ && (!seen || $column < minimum) { minimum=$column; seen=1 } END { if (seen) print minimum; else print "unavailable" }' "$ci194_sample_file" 2>/dev/null
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_periodic_count() {
+                if [ -n "$ci194_sample_file" ] && [ -r "$ci194_sample_file" ]; then
+                  awk 'END { if (NR >= 2) print NR - 2; else print "unavailable" }' "$ci194_sample_file" 2>/dev/null
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_started=$SECONDS
+              ci194_finish() {
+                trap - EXIT INT TERM
+                ci194_status=$1
+                ci194_command_status=$2
+                ci194_interruption=$3
+                ci194_sampler_status=unavailable
+                if [ -n "$ci194_sampler_pid" ] && kill -0 "$ci194_sampler_pid" 2>/dev/null; then ci194_sampler_status=active-at-stop; fi
+                if [ -n "$ci194_sampler_pid" ]; then
+                  kill -TERM "$ci194_sampler_pid" 2>/dev/null || true
+                  wait "$ci194_sampler_pid" 2>/dev/null || true
+                fi
+                ci194_workspace_final=$(ci194_read_free "$ci194_workspace_path")
+                ci194_target_final=$(ci194_read_free "$ci194_target_path")
+                ci194_store_sample "$ci194_workspace_final" "$ci194_target_final" || true
+                ci194_workspace_min=$(ci194_min_sample 1) || ci194_workspace_min=unavailable
+                ci194_target_min=$(ci194_min_sample 2) || ci194_target_min=unavailable
+                ci194_periodic_samples=$(ci194_periodic_count) || ci194_periodic_samples=unavailable
+                ci194_elapsed=$((SECONDS - ci194_started))
+                printf 'KUMO_CI_METRIC {"step":"%s","elapsed_seconds":"%s","command_exit_status":"%s","interruption_status":"%s","sample_interval_seconds":"5","periodic_sample_count":"%s","sampler_status":"%s","workspace_free_bytes_initial":"%s","workspace_free_bytes_min_sampled":"%s","workspace_free_bytes_final":"%s","target_free_bytes_initial":"%s","target_free_bytes_min_sampled":"%s","target_free_bytes_final":"%s","workspace_target_same_filesystem":"%s","sampling_note":"periodic filesystem free-space samples; approximate minimum, not process-level peak usage; hard cancellation may prevent final measurement; signal during sampler startup may prevent tracking it"}\n' "$ci194_label" "$ci194_elapsed" "$ci194_command_status" "$ci194_interruption" "$ci194_periodic_samples" "$ci194_sampler_status" "$ci194_workspace_initial" "$ci194_workspace_min" "$ci194_workspace_final" "$ci194_target_initial" "$ci194_target_min" "$ci194_target_final" "$ci194_same_fs" || true
+                if [ -n "$ci194_sample_file" ]; then rm -f -- "$ci194_sample_file" 2>/dev/null || true; fi
+                exit "$ci194_status"
+              }
+              trap 'ci194_finish "$?" "$?" none' EXIT
+              trap 'ci194_finish 130 unavailable 130' INT
+              trap 'ci194_finish 143 unavailable 143' TERM
+              ci194_store_sample "$ci194_workspace_initial" "$ci194_target_initial" || true
+              if [ -n "$ci194_sample_file" ]; then
+                (
+                  ci194_sampler_sleep_pid=""
+                  trap 'if [ -n "$ci194_sampler_sleep_pid" ]; then kill -TERM "$ci194_sampler_sleep_pid" 2>/dev/null || true; wait "$ci194_sampler_sleep_pid" 2>/dev/null || true; fi; exit 0' INT TERM
+                  while :; do
+                    sleep 5 &
+                    ci194_sampler_sleep_pid=$!
+                    if wait "$ci194_sampler_sleep_pid"; then :; else exit 0; fi
+                    ci194_sampler_sleep_pid=""
+                    ci194_record_sample || true
+                  done
+                ) &
+                ci194_sampler_pid=$!
+              fi
+              if "$@"; then ci194_status=0; else ci194_status=$?; fi
+              ci194_finish "$ci194_status" "$ci194_status" none
+            }
+            if [ -z "$FEATURES" ]; then
+              ci194_measure llm-build cargo build
+            else
+              ci194_measure llm-build cargo build --features "$FEATURES"
+            fi
           else
-            cargo build --features "$FEATURES"
+            if [ -z "$FEATURES" ]; then
+              cargo build
+            else
+              cargo build --features "$FEATURES"
+            fi
           fi
 
       - name: Test
         run: |
           FEATURES=$(echo "${{ matrix.features }}" | tr ' ' ',')
-          if [ -z "$FEATURES" ]; then
-            cargo test
+          if [ "${{ matrix.features }}" = "llm" ]; then
+            ci194_measure() {
+              ci194_label=$1
+              shift
+              ci194_workspace_path="${GITHUB_WORKSPACE:-$PWD}"
+              ci194_target_path="${CARGO_TARGET_DIR:-$ci194_workspace_path/target}"
+              if [ ! -e "$ci194_target_path" ]; then
+                ci194_target_path=$(dirname -- "$ci194_target_path" 2>/dev/null) || ci194_target_path="$ci194_workspace_path"
+              fi
+              ci194_sample_file=""
+              ci194_sampler_pid=""
+              if ci194_sample_file=$(mktemp 2>/dev/null); then :; else ci194_sample_file=""; fi
+              ci194_read_free() {
+                local output value
+                if output=$(df -B1 --output=avail "$1" 2>/dev/null); then
+                  value=${output##*$'\n'}
+                  case "$value" in
+                    ''|*[!0-9]*) printf 'unavailable' ;;
+                    *) printf '%s' "$value" ;;
+                  esac
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_device() {
+                local value
+                if value=$(stat -c '%d' -- "$1" 2>/dev/null) && [[ "$value" =~ ^[0-9]+$ ]]; then
+                  printf '%s' "$value"
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_workspace_device=$(ci194_device "$ci194_workspace_path")
+              ci194_target_device=$(ci194_device "$ci194_target_path")
+              if [ "$ci194_workspace_device" = unavailable ] || [ "$ci194_target_device" = unavailable ]; then
+                ci194_same_fs=unavailable
+              elif [ "$ci194_workspace_device" = "$ci194_target_device" ]; then
+                ci194_same_fs=true
+              else
+                ci194_same_fs=false
+              fi
+              ci194_workspace_initial=$(ci194_read_free "$ci194_workspace_path")
+              ci194_target_initial=$(ci194_read_free "$ci194_target_path")
+              ci194_store_sample() {
+                if [ -n "$ci194_sample_file" ]; then
+                  printf '%s %s\n' "$1" "$2" >> "$ci194_sample_file" 2>/dev/null || true
+                fi
+              }
+              ci194_record_sample() {
+                local workspace_free target_free
+                workspace_free=$(ci194_read_free "$ci194_workspace_path")
+                target_free=$(ci194_read_free "$ci194_target_path")
+                if [ -n "$ci194_sample_file" ]; then
+                  printf '%s %s\n' "$workspace_free" "$target_free" >> "$ci194_sample_file" 2>/dev/null || true
+                fi
+              }
+              ci194_min_sample() {
+                if [ -n "$ci194_sample_file" ] && [ -r "$ci194_sample_file" ]; then
+                  awk -v column="$1" '$column ~ /^[0-9]+$/ && (!seen || $column < minimum) { minimum=$column; seen=1 } END { if (seen) print minimum; else print "unavailable" }' "$ci194_sample_file" 2>/dev/null
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_periodic_count() {
+                if [ -n "$ci194_sample_file" ] && [ -r "$ci194_sample_file" ]; then
+                  awk 'END { if (NR >= 2) print NR - 2; else print "unavailable" }' "$ci194_sample_file" 2>/dev/null
+                else
+                  printf 'unavailable'
+                fi
+              }
+              ci194_started=$SECONDS
+              ci194_finish() {
+                trap - EXIT INT TERM
+                ci194_status=$1
+                ci194_command_status=$2
+                ci194_interruption=$3
+                ci194_sampler_status=unavailable
+                if [ -n "$ci194_sampler_pid" ] && kill -0 "$ci194_sampler_pid" 2>/dev/null; then ci194_sampler_status=active-at-stop; fi
+                if [ -n "$ci194_sampler_pid" ]; then
+                  kill -TERM "$ci194_sampler_pid" 2>/dev/null || true
+                  wait "$ci194_sampler_pid" 2>/dev/null || true
+                fi
+                ci194_workspace_final=$(ci194_read_free "$ci194_workspace_path")
+                ci194_target_final=$(ci194_read_free "$ci194_target_path")
+                ci194_store_sample "$ci194_workspace_final" "$ci194_target_final" || true
+                ci194_workspace_min=$(ci194_min_sample 1) || ci194_workspace_min=unavailable
+                ci194_target_min=$(ci194_min_sample 2) || ci194_target_min=unavailable
+                ci194_periodic_samples=$(ci194_periodic_count) || ci194_periodic_samples=unavailable
+                ci194_elapsed=$((SECONDS - ci194_started))
+                printf 'KUMO_CI_METRIC {"step":"%s","elapsed_seconds":"%s","command_exit_status":"%s","interruption_status":"%s","sample_interval_seconds":"5","periodic_sample_count":"%s","sampler_status":"%s","workspace_free_bytes_initial":"%s","workspace_free_bytes_min_sampled":"%s","workspace_free_bytes_final":"%s","target_free_bytes_initial":"%s","target_free_bytes_min_sampled":"%s","target_free_bytes_final":"%s","workspace_target_same_filesystem":"%s","sampling_note":"periodic filesystem free-space samples; approximate minimum, not process-level peak usage; hard cancellation may prevent final measurement; signal during sampler startup may prevent tracking it"}\n' "$ci194_label" "$ci194_elapsed" "$ci194_command_status" "$ci194_interruption" "$ci194_periodic_samples" "$ci194_sampler_status" "$ci194_workspace_initial" "$ci194_workspace_min" "$ci194_workspace_final" "$ci194_target_initial" "$ci194_target_min" "$ci194_target_final" "$ci194_same_fs" || true
+                if [ -n "$ci194_sample_file" ]; then rm -f -- "$ci194_sample_file" 2>/dev/null || true; fi
+                exit "$ci194_status"
+              }
+              trap 'ci194_finish "$?" "$?" none' EXIT
+              trap 'ci194_finish 130 unavailable 130' INT
+              trap 'ci194_finish 143 unavailable 143' TERM
+              ci194_store_sample "$ci194_workspace_initial" "$ci194_target_initial" || true
+              if [ -n "$ci194_sample_file" ]; then
+                (
+                  ci194_sampler_sleep_pid=""
+                  trap 'if [ -n "$ci194_sampler_sleep_pid" ]; then kill -TERM "$ci194_sampler_sleep_pid" 2>/dev/null || true; wait "$ci194_sampler_sleep_pid" 2>/dev/null || true; fi; exit 0' INT TERM
+                  while :; do
+                    sleep 5 &
+                    ci194_sampler_sleep_pid=$!
+                    if wait "$ci194_sampler_sleep_pid"; then :; else exit 0; fi
+                    ci194_sampler_sleep_pid=""
+                    ci194_record_sample || true
+                  done
+                ) &
+                ci194_sampler_pid=$!
+              fi
+              if "$@"; then ci194_status=0; else ci194_status=$?; fi
+              ci194_finish "$ci194_status" "$ci194_status" none
+            }
+            if [ -z "$FEATURES" ]; then
+              ci194_measure llm-test cargo test
+            else
+              ci194_measure llm-test cargo test --features "$FEATURES"
+            fi
           else
-            cargo test --features "$FEATURES"
+            if [ -z "$FEATURES" ]; then
+              cargo test
+            else
+              cargo test --features "$FEATURES"
+            fi
           fi
 
       - name: Free feature build output before cache finalization
