@@ -12,16 +12,19 @@ New-Item -ItemType Directory -Force -Path "results" | Out-Null
 
 $useLocal = $Local.IsPresent -or $Scale.IsPresent
 $classicLockPath = $null
-try {
 $invocationLockPath = Join-Path $PSScriptRoot "results\.benchmark-invocation.lock"
+$ownsInvocationLock = $false
+$classicEnvironmentSnapshot = $null
+$classicEnvironmentNames = @("COMPOSE_FILE", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR", "COMPOSE_REMOVE_ORPHANS", "COMPOSE_IGNORE_ORPHANS", "COMPOSE_CONVERT_WINDOWS_PATHS", "TARGET_URL", "TARGET_URLS", "CONCURRENCY", "TOTAL_PAGES", "ITEMS_PER_PAGE", "WORKLOAD_CHAINS", "STORE_MODE", "SCALE_MODE", "SOAK_MODE", "REALISTIC_MODE", "KUMO_VERSION")
+try {
 try {
     New-Item -ItemType Directory -Path $invocationLockPath -ErrorAction Stop | Out-Null
 } catch {
     throw "another benchmark invocation owns shared results, or a stale lock exists at $invocationLockPath"
 }
-$classicEnvironmentNames = @("COMPOSE_FILE", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR", "COMPOSE_REMOVE_ORPHANS", "COMPOSE_IGNORE_ORPHANS", "COMPOSE_CONVERT_WINDOWS_PATHS", "TARGET_URL", "TARGET_URLS", "CONCURRENCY", "TOTAL_PAGES", "ITEMS_PER_PAGE", "WORKLOAD_CHAINS", "STORE_MODE", "SCALE_MODE", "SOAK_MODE", "REALISTIC_MODE", "KUMO_VERSION")
-$classicEnvironmentSnapshot = @{}
+$ownsInvocationLock = $true
 if (-not $Scale) {
+    $classicEnvironmentSnapshot = @{}
     foreach ($name in $classicEnvironmentNames) {
         $classicEnvironmentSnapshot[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
     }
@@ -91,12 +94,6 @@ if (-not $Scale) {
     $expectedPages = 50
     $expectedItems = [long]$expectedPages * [long]$itemsPerPage
     $aggregatePath = if ($useLocal) { "results\latest_local.json" } else { "results\latest.json" }
-    $classicLockPath = Join-Path $PSScriptRoot "results\.classic-standard.lock"
-    try {
-        New-Item -ItemType Directory -Path $classicLockPath -ErrorAction Stop | Out-Null
-    } catch {
-        throw "another classic benchmark invocation owns results, or a stale lock exists at $classicLockPath"
-    }
 }
 
 if (-not $Scale) {
@@ -423,13 +420,13 @@ if ($useLocal) {
 $suffix = if ($useLocal) { "_local" } else { "" }
 Write-MedianResults -Services @("kumo", "scrapy", "colly") -OutputPath "results\latest$($suffix).json"
 } finally {
-    if ($classicLockPath -and (Test-Path -LiteralPath $classicLockPath -PathType Container)) {
-        Remove-Item -LiteralPath $classicLockPath -Force -ErrorAction SilentlyContinue
-    }
-    if (-not $Scale) {
+    try {
+    if (-not $Scale -and $null -ne $classicEnvironmentSnapshot) {
         foreach ($name in $classicEnvironmentNames) {
             [Environment]::SetEnvironmentVariable($name, $classicEnvironmentSnapshot[$name], "Process")
         }
     }
-    if (Test-Path -LiteralPath $invocationLockPath -PathType Container) { Remove-Item -LiteralPath $invocationLockPath -Force -ErrorAction SilentlyContinue }
+    } finally {
+        if ($ownsInvocationLock) { Remove-Item -LiteralPath $invocationLockPath -Force -ErrorAction SilentlyContinue }
+    }
 }

@@ -101,11 +101,23 @@ fi
 
 mkdir -p results
 INVOCATION_LOCK_DIR="results/.benchmark-invocation.lock"
+OWNS_INVOCATION_LOCK=false
+REALISTIC_SERVER_ACTIVE=false
+MOCKSERVER_ACTIVE=false
+cleanup_invocation() {
+    status=$?
+    trap - EXIT
+    if $REALISTIC_SERVER_ACTIVE; then docker compose stop realisticserver >/dev/null 2>&1 || true; fi
+    if $MOCKSERVER_ACTIVE; then docker compose stop mockserver >/dev/null 2>&1 || true; fi
+    if $OWNS_INVOCATION_LOCK; then rmdir "$INVOCATION_LOCK_DIR" 2>/dev/null || true; fi
+    exit "$status"
+}
 if ! mkdir "$INVOCATION_LOCK_DIR" 2>/dev/null; then
     echo "error: another benchmark invocation owns shared results, or a stale lock exists at $INVOCATION_LOCK_DIR" >&2
     exit 1
 fi
-trap 'rmdir "$INVOCATION_LOCK_DIR" 2>/dev/null || true' EXIT
+OWNS_INVOCATION_LOCK=true
+trap cleanup_invocation EXIT
 if $CLASSIC_MODE; then
     for override_file in compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
         if [[ -e "$SCRIPT_DIR/$override_file" ]]; then
@@ -182,7 +194,7 @@ echo "    KUMO_VERSION=$KUMO_VERSION"
 docker compose build
 
 start_realistic_server() {
-    trap 'docker compose stop realisticserver >/dev/null 2>&1 || true' EXIT
+    REALISTIC_SERVER_ACTIVE=true
     docker compose up -d realisticserver
     for _ in $(seq 1 30); do
         if curl --fail --silent http://localhost:18080/health >/dev/null; then
@@ -204,7 +216,7 @@ start_realistic_server() {
 
 stop_realistic_server() {
     docker compose stop realisticserver
-    trap - EXIT
+    REALISTIC_SERVER_ACTIVE=false
 }
 
 if $SCALE; then
@@ -313,7 +325,7 @@ if $STORE_BENCHMARK; then
     echo ""
     echo "==> Kumo output-store overhead benchmark..."
     docker compose up -d mockserver
-    trap 'docker compose stop mockserver >/dev/null 2>&1 || true' EXIT
+    MOCKSERVER_ACTIVE=true
     sleep 1
 
     TARGET_URLS=""
@@ -367,7 +379,7 @@ if $STORE_BENCHMARK; then
         --output "$result_dir/summary.md" \
         --json-output "$result_dir/summary.json"
     docker compose stop mockserver
-    trap - EXIT
+    MOCKSERVER_ACTIVE=false
     exit 0
 fi
 
