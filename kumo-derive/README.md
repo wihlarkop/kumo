@@ -12,7 +12,7 @@ Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) — generat
 - **Unreleased `main` (planned coordinated `kumo 0.6.0` / `kumo-derive 0.2.0` release):**
   - Adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs.
   - Macro expansion now routes `async_trait` and `serde_json` through `::kumo::__private` ([#189](https://github.com/wihlarkop/kumo/pull/189)), so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]`.
-  - `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (publication compatibility blocker tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)); target `kumo`'s Rust **1.94+** MSRV.
+  - `kumo-derive/Cargo.toml` declares `rust-version = "1.85"`. The earlier pinned Git revision `2b1987fb6536e83ab9d4344d8d67b3bf382402c1` still contains Rust 1.88+ `if let` chains; PR [#197](https://github.com/wihlarkop/kumo/pull/197) removed them from current `main`. Standalone Rust 1.85 compilation and downstream verification remain deferred. The coordinated `kumo-derive 0.2.0` / core `kumo 0.6.0` publication compatibility blocker remains tracked separately in [#161](https://github.com/wihlarkop/kumo/issues/161); core `kumo` targets Rust **1.94+**.
   - Fresh downstream consumer resolution and MSRV verification remain unverified (deferred to final QA under [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136)), including for recipes that omit `stealth`.
 
 ## Installation
