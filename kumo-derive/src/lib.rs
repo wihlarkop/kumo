@@ -527,35 +527,25 @@ fn field_kind(ty: &Type) -> syn::Result<FieldKind> {
             &["std", "option", "Option"],
             &["core", "option", "Option"],
         ],
-    ) && let Some(kind) = value_kind(inner)
-    {
-        return Ok(FieldKind::Optional(kind));
-    }
-    if let Some(inner) = container_inner(
-        ty,
-        &[
-            &["Option"],
-            &["std", "option", "Option"],
-            &["core", "option", "Option"],
-        ],
-    ) && is_nested_extract_type(inner)
-    {
-        return Ok(FieldKind::OptionalNested);
+    ) {
+        if let Some(kind) = value_kind(inner) {
+            return Ok(FieldKind::Optional(kind));
+        }
+        if is_nested_extract_type(inner) {
+            return Ok(FieldKind::OptionalNested);
+        }
     }
 
     if let Some(inner) = container_inner(
         ty,
         &[&["Vec"], &["std", "vec", "Vec"], &["alloc", "vec", "Vec"]],
-    ) && let Some(kind) = value_kind(inner)
-    {
-        return Ok(FieldKind::Vec(kind));
-    }
-    if let Some(inner) = container_inner(
-        ty,
-        &[&["Vec"], &["std", "vec", "Vec"], &["alloc", "vec", "Vec"]],
-    ) && is_nested_extract_type(inner)
-    {
-        return Ok(FieldKind::VecNested);
+    ) {
+        if let Some(kind) = value_kind(inner) {
+            return Ok(FieldKind::Vec(kind));
+        }
+        if is_nested_extract_type(inner) {
+            return Ok(FieldKind::VecNested);
+        }
     }
 
     if is_nested_extract_type(ty) {
@@ -569,49 +559,55 @@ fn field_kind(ty: &Type) -> syn::Result<FieldKind> {
 }
 
 fn value_kind(ty: &Type) -> Option<ValueKind> {
-    if let Type::Path(tp) = ty
-        && tp.qself.is_none()
-        && let Some(seg) = tp.path.segments.last()
-        && tp
-            .path
-            .segments
-            .iter()
-            .all(|seg| matches!(seg.arguments, PathArguments::None))
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let seg = tp.path.segments.last()?;
+    if !tp
+        .path
+        .segments
+        .iter()
+        .all(|seg| matches!(seg.arguments, PathArguments::None))
     {
-        let name = seg.ident.to_string();
-        if path_is_one_of(
-            &tp.path,
-            &[
-                &["String"],
-                &["std", "string", "String"],
-                &["alloc", "string", "String"],
-            ],
-        ) {
-            return Some(ValueKind::String);
-        }
-        if name == "bool" && is_primitive_path(&tp.path, &name) {
-            return Some(ValueKind::Scalar(ScalarKind::Bool));
-        }
-        if matches!(
-            name.as_str(),
-            "i8" | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "isize"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "usize"
-        ) && is_primitive_path(&tp.path, &name)
-        {
-            return Some(ValueKind::Scalar(ScalarKind::Int));
-        }
-        if matches!(name.as_str(), "f32" | "f64") && is_primitive_path(&tp.path, &name) {
-            return Some(ValueKind::Scalar(ScalarKind::Float));
-        }
+        return None;
+    }
+
+    let name = seg.ident.to_string();
+    if path_is_one_of(
+        &tp.path,
+        &[
+            &["String"],
+            &["std", "string", "String"],
+            &["alloc", "string", "String"],
+        ],
+    ) {
+        return Some(ValueKind::String);
+    }
+    if name == "bool" && is_primitive_path(&tp.path, &name) {
+        return Some(ValueKind::Scalar(ScalarKind::Bool));
+    }
+    if matches!(
+        name.as_str(),
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    ) && is_primitive_path(&tp.path, &name)
+    {
+        return Some(ValueKind::Scalar(ScalarKind::Int));
+    }
+    if matches!(name.as_str(), "f32" | "f64") && is_primitive_path(&tp.path, &name) {
+        return Some(ValueKind::Scalar(ScalarKind::Float));
     }
     None
 }
@@ -663,9 +659,10 @@ fn is_nested_extract_type(ty: &Type) -> bool {
     let Some(last) = tp.path.segments.last() else {
         return false;
     };
-    if let Some(first) = tp.path.segments.first()
-        && matches!(first.ident.to_string().as_str(), "std" | "core" | "alloc")
-    {
+    let Some(first) = tp.path.segments.first() else {
+        return false;
+    };
+    if matches!(first.ident.to_string().as_str(), "std" | "core" | "alloc") {
         return false;
     }
     !matches!(
@@ -714,11 +711,13 @@ fn path_has_segments(path: &Path, expected: &[&str]) -> bool {
 }
 
 fn type_name(ty: &Type) -> String {
-    if let Type::Path(tp) = ty
-        && tp.qself.is_none()
-        && let Some(seg) = tp.path.segments.last()
-    {
-        return seg.ident.to_string();
+    match ty {
+        Type::Path(tp) if tp.qself.is_none() => {
+            if let Some(seg) = tp.path.segments.last() {
+                return seg.ident.to_string();
+            }
+        }
+        _ => {}
     }
     quote!(#ty).to_string()
 }
@@ -732,27 +731,43 @@ fn vec_inner_type_name(ty: &Type) -> String {
 }
 
 fn type_argument_name(ty: &Type, container: &str) -> Option<String> {
-    if let Type::Path(tp) = ty
-        && tp.qself.is_none()
-        && let Some(seg) = tp.path.segments.last()
-        && seg.ident == container
-        && let PathArguments::AngleBracketed(args) = &seg.arguments
-        && args.args.len() == 1
-        && let Some(GenericArgument::Type(inner)) = args.args.first()
-    {
-        return Some(type_name(inner));
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
     }
-    None
+    let seg = tp.path.segments.last()?;
+    if seg.ident != container {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(type_name(inner)),
+        _ => None,
+    }
 }
 
 fn container_inner_type(ty: &Type) -> &Type {
-    if let Type::Path(tp) = ty
-        && let Some(seg) = tp.path.segments.last()
-        && let PathArguments::AngleBracketed(args) = &seg.arguments
-        && args.args.len() == 1
-        && let Some(GenericArgument::Type(inner)) = args.args.first()
-    {
-        return inner;
+    let Type::Path(tp) = ty else {
+        return ty;
+    };
+    let Some(seg) = tp.path.segments.last() else {
+        return ty;
+    };
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return ty;
+    };
+    if args.args.len() != 1 {
+        return ty;
     }
-    ty
+    match args.args.first() {
+        Some(GenericArgument::Type(inner)) => inner,
+        _ => ty,
+    }
 }
