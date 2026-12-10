@@ -100,6 +100,12 @@ if ! $SCALE && [[ -z "$WORKLOAD" ]] && ! $REALISTIC && ! $REALISTIC_COMPARE && !
 fi
 
 mkdir -p results
+INVOCATION_LOCK_DIR="results/.benchmark-invocation.lock"
+if ! mkdir "$INVOCATION_LOCK_DIR" 2>/dev/null; then
+    echo "error: another benchmark invocation owns shared results, or a stale lock exists at $INVOCATION_LOCK_DIR" >&2
+    exit 1
+fi
+trap 'rmdir "$INVOCATION_LOCK_DIR" 2>/dev/null || true' EXIT
 if $CLASSIC_MODE; then
     for override_file in compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
         if [[ -e "$SCRIPT_DIR/$override_file" ]]; then
@@ -107,18 +113,12 @@ if $CLASSIC_MODE; then
             exit 2
         fi
     done
-    CLASSIC_LOCK_DIR="results/.classic-standard.lock"
-    if ! mkdir "$CLASSIC_LOCK_DIR" 2>/dev/null; then
-        echo "error: another classic benchmark invocation owns results, or a stale lock exists at $CLASSIC_LOCK_DIR" >&2
-        exit 1
-    fi
-    trap 'rmdir "$CLASSIC_LOCK_DIR" 2>/dev/null || true' EXIT
-
     export COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
     export COMPOSE_DISABLE_ENV_FILE=1
     export COMPOSE_ENV_FILES=""
     export COMPOSE_PROFILES=""
-    export COMPOSE_PROJECT_NAME=benchmark COMPOSE_PATH_SEPARATOR=';'
+    checkout_hash="$(printf '%s' "$SCRIPT_DIR" | sha256sum | cut -c1-12)"
+    export COMPOSE_PROJECT_NAME="kumo-bench-$checkout_hash" COMPOSE_PATH_SEPARATOR=';'
     export COMPOSE_REMOVE_ORPHANS=0 COMPOSE_IGNORE_ORPHANS=0 COMPOSE_CONVERT_WINDOWS_PATHS=0
     export SCALE_MODE=false SOAK_MODE=false REALISTIC_MODE=false STORE_MODE=jsonl
     export TARGET_URLS=""

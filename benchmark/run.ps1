@@ -12,7 +12,19 @@ New-Item -ItemType Directory -Force -Path "results" | Out-Null
 
 $useLocal = $Local.IsPresent -or $Scale.IsPresent
 $classicLockPath = $null
+try {
+$invocationLockPath = Join-Path $PSScriptRoot "results\.benchmark-invocation.lock"
+try {
+    New-Item -ItemType Directory -Path $invocationLockPath -ErrorAction Stop | Out-Null
+} catch {
+    throw "another benchmark invocation owns shared results, or a stale lock exists at $invocationLockPath"
+}
+$classicEnvironmentNames = @("COMPOSE_FILE", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR", "COMPOSE_REMOVE_ORPHANS", "COMPOSE_IGNORE_ORPHANS", "COMPOSE_CONVERT_WINDOWS_PATHS", "TARGET_URL", "TARGET_URLS", "CONCURRENCY", "TOTAL_PAGES", "ITEMS_PER_PAGE", "WORKLOAD_CHAINS", "STORE_MODE", "SCALE_MODE", "SOAK_MODE", "REALISTIC_MODE", "KUMO_VERSION")
+$classicEnvironmentSnapshot = @{}
 if (-not $Scale) {
+    foreach ($name in $classicEnvironmentNames) {
+        $classicEnvironmentSnapshot[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    }
     if ($Runs -lt 1) {
         throw "classic benchmark Runs must be positive"
     }
@@ -60,7 +72,8 @@ if (-not $Scale) {
     $env:COMPOSE_DISABLE_ENV_FILE = "1"
     $env:COMPOSE_ENV_FILES = ""
     $env:COMPOSE_PROFILES = ""
-    $env:COMPOSE_PROJECT_NAME = "benchmark"
+    $checkoutHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot))).Replace("-", "").Substring(0, 12).ToLowerInvariant()
+    $env:COMPOSE_PROJECT_NAME = "kumo-bench-$checkoutHash"
     $env:COMPOSE_PATH_SEPARATOR = ";"
     $env:COMPOSE_REMOVE_ORPHANS = "0"
     $env:COMPOSE_IGNORE_ORPHANS = "0"
@@ -86,7 +99,6 @@ if (-not $Scale) {
     }
 }
 
-try {
 if (-not $Scale) {
     Remove-Item -LiteralPath $aggregatePath,"$aggregatePath.tmp" -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $aggregatePath) {
@@ -414,4 +426,10 @@ Write-MedianResults -Services @("kumo", "scrapy", "colly") -OutputPath "results\
     if ($classicLockPath -and (Test-Path -LiteralPath $classicLockPath -PathType Container)) {
         Remove-Item -LiteralPath $classicLockPath -Force -ErrorAction SilentlyContinue
     }
+    if (-not $Scale) {
+        foreach ($name in $classicEnvironmentNames) {
+            [Environment]::SetEnvironmentVariable($name, $classicEnvironmentSnapshot[$name], "Process")
+        }
+    }
+    if (Test-Path -LiteralPath $invocationLockPath -PathType Container) { Remove-Item -LiteralPath $invocationLockPath -Force -ErrorAction SilentlyContinue }
 }
