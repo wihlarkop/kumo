@@ -4,7 +4,10 @@ use std::{
     io::{Read, Write},
     marker::PhantomData,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +16,11 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use tokio::sync::Mutex;
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, OwnedMutexGuard},
+    task::{JoinError, JoinHandle},
+};
 
 use crate::{
     error::KumoError,
@@ -1696,11 +1703,94 @@ fn read_legacy_file(mut file: fs::File, filename: &str, label: &str) -> Result<V
     Ok(bytes)
 }
 
+struct FileFrontierStorage {
+    dir: PathBuf,
+    storage_dir: PathBuf,
+    health_latch: HealthLatch,
+    terminal_counts: OnceLock<(usize, usize)>,
+    _lock_file: fs::File,
+}
+
+impl FileFrontierStorage {
+    fn check_terminal(&self) -> Result<(), KumoError> {
+        if self.terminal_counts.get().is_some() {
+            return Err(BlockingTransaction::terminal_error());
+        }
+        Ok(())
+    }
+
+    fn check_health(&self) -> Result<(), KumoError> {
+        self.check_terminal()?;
+        self.health_latch.check()
+    }
+}
+
+enum BlockingPhase {
+    Queued,
+    Running { queued: usize, seen: usize },
+    Finished,
+}
+
+struct BlockingTransaction {
+    state: OwnedMutexGuard<FrontierState>,
+    storage: Arc<FileFrontierStorage>,
+    phase: BlockingPhase,
+}
+
+impl BlockingTransaction {
+    fn run<T>(
+        &mut self,
+        operation: impl FnOnce(&mut FrontierState, &FileFrontierStorage) -> T,
+    ) -> T {
+        self.phase = BlockingPhase::Running {
+            queued: self.state.queue.len(),
+            seen: self.state.seen_exact.len(),
+        };
+        let result = operation(&mut self.state, &self.storage);
+        self.phase = BlockingPhase::Finished;
+        result
+    }
+
+    fn dispatch_error() -> KumoError {
+        KumoError::store_msg("FileFrontier persistence task was discarded before execution")
+    }
+
+    fn terminal_error() -> KumoError {
+        KumoError::store_msg("FileFrontier persistence task panicked; drop and reopen the frontier")
+    }
+
+    fn join_error(error: JoinError) -> KumoError {
+        // Transaction drop publishes health while it still owns admission.
+        if error.is_cancelled() {
+            Self::dispatch_error()
+        } else {
+            Self::terminal_error()
+        }
+    }
+}
+
+impl Drop for BlockingTransaction {
+    fn drop(&mut self) {
+        match self.phase {
+            BlockingPhase::Queued => self
+                .storage
+                .health_latch
+                .latch_owned(Self::dispatch_error()),
+            BlockingPhase::Running { queued, seen } => {
+                // The commit outcome may be unknown. Publish terminal health before
+                // releasing the guard, keeping only pre-operation diagnostic counts.
+                let _ = self.storage.terminal_counts.set((queued, seen));
+            }
+            BlockingPhase::Finished => {}
+        }
+    }
+}
+
 /// File-backed frontier that persists queue state to disk in crash-consistent
 /// Format v2 so a crawl can be resumed after a process crash or intentional stop.
 ///
 /// Format v2 directory layout inside `dir`:
-/// - `frontier.lock`                 — cooperative exclusive OS lock (`fs::File::try_lock`), held for the frontier lifetime
+/// - `frontier.lock`                 — cooperative exclusive OS lock (`fs::File::try_lock`), held by the frontier and its outstanding transactions
 /// - `manifest.json`                 — authoritative commit pointer with generation, explicit previous generation, canonical snapshot filename, byte length, and IEEE CRC32
 /// - `snapshot-{generation:020}.json` — immutable generation snapshots containing pending queue, in-flight leases, dead letters, lease sequence counter, and exact seen dedup keys
 ///
@@ -1723,6 +1813,11 @@ fn read_legacy_file(mut file: fs::File, filename: &str, label: &str) -> Result<V
 /// visible `manifest.json`, skip GC, latch the error, and never hand out a
 /// lease following uncertain persistence.
 ///
+/// Async operations that persist state require a Tokio runtime. Each blocking
+/// transaction owns the state guard and directory lock through finalization,
+/// even if the caller drops its future. [Self::open] and [Self::migrate_legacy]
+/// are synchronous.
+///
 /// Legacy v1 directories (published `kumo 0.5.0` two-file or unreleased `main`
 /// four-file layouts) are never auto-migrated in place by [`FileFrontier::open`].
 /// Use [`FileFrontier::migrate_legacy`] offline with an operator-created
@@ -1735,12 +1830,9 @@ fn read_legacy_file(mut file: fs::File, filename: &str, label: &str) -> Result<V
 ///     .frontier(FileFrontier::open("./crawl-state")?)
 /// ```
 pub struct FileFrontier {
-    state: Mutex<FrontierState>,
-    dir: PathBuf,
-    storage_dir: PathBuf,
+    state: Arc<Mutex<FrontierState>>,
+    storage: Arc<FileFrontierStorage>,
     flush_every: usize,
-    health_latch: HealthLatch,
-    _lock_file: fs::File,
 }
 
 /// Snapshot of a [`FileFrontier`] in-memory state.
@@ -1759,7 +1851,7 @@ pub struct FileFrontierState {
 impl std::fmt::Debug for FileFrontier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileFrontier")
-            .field("dir", &self.dir)
+            .field("dir", &self.storage.dir)
             .field("flush_every", &self.flush_every)
             .finish()
     }
@@ -1769,7 +1861,8 @@ impl FileFrontier {
     /// Open a Format v2 frontier backed by `dir`.
     ///
     /// Acquires a cooperative exclusive lock on `frontier.lock` for the
-    /// lifetime of the returned `FileFrontier`. Fresh directories do not write
+    /// lifetime of the returned `FileFrontier` and its outstanding persistence
+    /// transactions. Fresh directories do not write
     /// `manifest.json` or a snapshot until a flush or lease transition commits.
     ///
     /// Fails closed on corrupt, ambiguous, missing-manifest, mixed v1/v2, or
@@ -1955,12 +2048,15 @@ impl FileFrontier {
         }
 
         Ok(Self {
-            state: Mutex::new(frontier_state),
-            dir: requested_dir,
-            storage_dir: dir,
+            state: Arc::new(Mutex::new(frontier_state)),
+            storage: Arc::new(FileFrontierStorage {
+                dir: requested_dir,
+                storage_dir: dir,
+                health_latch: HealthLatch::new(),
+                terminal_counts: OnceLock::new(),
+                _lock_file: lock_file,
+            }),
             flush_every: DEFAULT_FLUSH_EVERY,
-            health_latch: HealthLatch::new(),
-            _lock_file: lock_file,
         })
     }
 
@@ -2165,39 +2261,196 @@ impl FileFrontier {
 
     /// Return a lightweight snapshot of the loaded frontier state.
     ///
-    /// This is useful after opening a persisted frontier to confirm how much
-    /// queued and deduplication state was recovered before resuming a crawl.
+    /// After a terminal persistence panic, counts are from before the failed
+    /// operation. Use [Frontier::check_health] to distinguish that case.
     pub async fn state(&self) -> FileFrontierState {
         let state = self.state.lock().await;
+        let (queued, seen) = self
+            .storage
+            .terminal_counts
+            .get()
+            .copied()
+            .unwrap_or_else(|| (state.queue.len(), state.seen_exact.len()));
         FileFrontierState {
-            dir: self.dir.clone(),
-            queued: state.queue.len(),
-            seen: state.seen_exact.len(),
+            dir: self.storage.dir.clone(),
+            queued,
+            seen,
             flush_every: self.flush_every,
         }
     }
 
-    /// Flush current state to disk immediately. Call this before stopping the
-    /// engine early if you want to resume the crawl later.
+    /// Flush current state to disk on the current Tokio runtime's blocking pool.
     ///
-    /// If a prior auto-flush or persistence failure was latched, this commits a
-    /// fresh Format v2 snapshot first; only after the commit (including
-    /// post-commit directory sync) succeeds does it consume the latch and
-    /// return that prior error so unreported failures are never silently
-    /// cleared.
+    /// A successful flush returns and consumes the prior latched error when its
+    /// completion is observed. Dropping the future after submission can leave
+    /// a committed snapshot and preserves any prior error.
     pub async fn flush(&self) -> Result<(), KumoError> {
-        let mut state = self.state.lock().await;
-        match state.commit_snapshot(&self.storage_dir) {
-            Ok(()) => {}
-            Err(CommitError::PreCommit(err)) | Err(CommitError::PostCommitSyncUncertain(err)) => {
-                self.health_latch.latch_ref(&err);
-                return Err(err);
-            }
-        }
-        if let Some(latched) = self.health_latch.take_if_latched() {
-            return Err(latched);
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let completion = self
+            .submit(state, |mut transaction| {
+                let pending_error = transaction.run(|state, storage| {
+                    if let Err(
+                        CommitError::PreCommit(err) | CommitError::PostCommitSyncUncertain(err),
+                    ) = state.commit_snapshot(&storage.storage_dir)
+                    {
+                        storage.health_latch.latch_ref(&err);
+                        return Err(err);
+                    }
+                    Ok(storage.health_latch.check().is_err())
+                })?;
+                Ok::<_, KumoError>(pending_error.then_some(transaction))
+            })?
+            .await
+            .map_err(BlockingTransaction::join_error)?
+            .ok_or_else(BlockingTransaction::terminal_error)??;
+
+        // Consume under the same admission, in the poll observing completion.
+        if let Some(transaction) = completion
+            && let Some(error) = transaction.storage.health_latch.take_if_latched()
+        {
+            return Err(error);
         }
         Ok(())
+    }
+
+    async fn enqueue(
+        &self,
+        queued: FrontierRequest,
+        deduplicate: bool,
+        rollback_event: &'static str,
+    ) -> bool {
+        let mut state = Arc::clone(&self.state).lock_owned().await;
+        if self.storage.check_terminal().is_err() {
+            return false;
+        }
+
+        let dedup_key = if deduplicate {
+            let key = queued.request().dedup_key().to_string();
+            if state.seen_exact.contains(&key) {
+                if !state.seen_bloom.check(&key) {
+                    state.seen_bloom.set(&key);
+                }
+                return false;
+            }
+            Some(key)
+        } else {
+            None
+        };
+
+        let prev_push_count = state.push_count;
+        let next_push_count = if self.flush_every == 0 {
+            prev_push_count
+        } else {
+            prev_push_count.checked_add(1).unwrap_or(self.flush_every)
+        };
+        let should_flush = self.flush_every != 0 && next_push_count >= self.flush_every;
+        let append = move |state: &mut FrontierState| {
+            if let Some(key) = &dedup_key {
+                state.seen_exact.insert(key.clone());
+            }
+            state.push_count = if should_flush { 0 } else { next_push_count };
+            state.queue.push_back(queued);
+            dedup_key
+        };
+
+        if !should_flush {
+            if let Some(key) = append(&mut state) {
+                state.seen_bloom.set(&key);
+            }
+            return true;
+        }
+
+        self.transact(state, move |state, storage| {
+            let dedup_key = append(state);
+            match state.commit_snapshot(&storage.storage_dir) {
+                Ok(()) => {}
+                Err(CommitError::PreCommit(err)) => {
+                    state.queue.pop_back();
+                    if let Some(key) = dedup_key {
+                        state.seen_exact.remove(&key);
+                    }
+                    state.push_count = prev_push_count;
+                    tracing::error!(
+                        target: crate::logging::target::CRAWL,
+                        event = rollback_event,
+                        stage = "pre_commit_rollback",
+                        dir = %storage.dir.display(),
+                        error = %err,
+                        "auto-flush failed before commit; rolled back enqueue and push counter"
+                    );
+                    storage.health_latch.latch_owned(err);
+                    return false;
+                }
+                Err(CommitError::PostCommitSyncUncertain(err)) => {
+                    storage.health_latch.latch_owned(err);
+                }
+            }
+            if let Some(key) = dedup_key {
+                state.seen_bloom.set(&key);
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        state: OwnedMutexGuard<FrontierState>,
+        run: impl FnOnce(BlockingTransaction) -> T + Send + 'static,
+    ) -> Result<JoinHandle<Option<T>>, KumoError> {
+        self.storage.check_terminal()?;
+        let runtime = Handle::try_current().map_err(|source| {
+            let error =
+                KumoError::store("FileFrontier persistence requires a Tokio runtime", source);
+            self.storage.health_latch.latch_ref(&error);
+            error
+        })?;
+
+        // Tokio can panic while submitting after it has already queued the
+        // closure (for example, if it cannot start a blocking thread). Hold
+        // the transaction in a slot until submission returns. A queued discard
+        // only drops the closure's Arc, even if it happens inside spawn_blocking.
+        let slot = Arc::new(StdMutex::new(Some(BlockingTransaction {
+            state,
+            storage: Arc::clone(&self.storage),
+            phase: BlockingPhase::Queued,
+        })));
+        let worker_slot = Arc::clone(&slot);
+        let mut pending = slot.lock().unwrap_or_else(|error| error.into_inner());
+        let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.spawn_blocking(move || {
+                let transaction = worker_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                transaction.map(run)
+            })
+        }));
+        match task {
+            Ok(task) => Ok(task),
+            Err(_) => {
+                if let Some(mut transaction) = pending.take() {
+                    let _ = self.storage.terminal_counts.set((
+                        transaction.state.queue.len(),
+                        transaction.state.seen_exact.len(),
+                    ));
+                    transaction.phase = BlockingPhase::Finished;
+                }
+                Err(BlockingTransaction::terminal_error())
+            }
+        }
+    }
+
+    async fn transact<T: Send + 'static>(
+        &self,
+        state: OwnedMutexGuard<FrontierState>,
+        operation: impl FnOnce(&mut FrontierState, &FileFrontierStorage) -> T + Send + 'static,
+    ) -> Result<T, KumoError> {
+        self.submit(state, move |mut transaction| transaction.run(operation))?
+            .await
+            .map_err(BlockingTransaction::join_error)?
+            .ok_or_else(BlockingTransaction::terminal_error)
     }
 }
 
@@ -2227,123 +2480,27 @@ impl Frontier for FileFrontier {
     }
 
     async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        let mut state = self.state.lock().await;
-        let inserted_dedup_key = if !request.dont_filter_enabled() {
-            let key = request.dedup_key().to_string();
-            if state.seen_bloom.check(&key) && state.seen_exact.contains(&key) {
-                return false;
-            }
-            if !state.seen_exact.insert(key.clone()) {
-                state.seen_bloom.set(&key);
-                return false;
-            }
-            Some(key)
-        } else {
-            None
-        };
-
-        let prev_push_count = state.push_count;
-        let should_flush = if self.flush_every != 0 {
-            let next = prev_push_count.checked_add(1).unwrap_or(self.flush_every);
-            if next >= self.flush_every {
-                state.push_count = 0;
-                true
-            } else {
-                state.push_count = next;
-                false
-            }
-        } else {
-            false
-        };
-
-        state
-            .queue
-            .push_back(FrontierRequest::new(request, depth, 0));
-
-        if should_flush {
-            match state.commit_snapshot(&self.storage_dir) {
-                Ok(()) => {
-                    if let Some(key) = inserted_dedup_key {
-                        state.seen_bloom.set(&key);
-                    }
-                    true
-                }
-                Err(CommitError::PreCommit(err)) => {
-                    state.queue.pop_back();
-                    if let Some(key) = inserted_dedup_key {
-                        state.seen_exact.remove(&key);
-                    }
-                    state.push_count = prev_push_count;
-                    tracing::error!(
-                        target: crate::logging::target::CRAWL,
-                        event = "frontier.file.push_pre_commit_rollback",
-                        stage = "pre_commit_rollback",
-                        dir = %self.dir.display(),
-                        error = %err,
-                        "auto-flush failed before commit; rolled back push request, dedup entry, and push counter"
-                    );
-                    self.health_latch.latch_owned(err);
-                    false
-                }
-                Err(CommitError::PostCommitSyncUncertain(err)) => {
-                    if let Some(key) = inserted_dedup_key {
-                        state.seen_bloom.set(&key);
-                    }
-                    self.health_latch.latch_owned(err);
-                    true
-                }
-            }
-        } else {
-            if let Some(key) = inserted_dedup_key {
-                state.seen_bloom.set(&key);
-            }
-            true
-        }
+        let deduplicate = !request.dont_filter_enabled();
+        self.enqueue(
+            FrontierRequest::new(request, depth, 0),
+            deduplicate,
+            "frontier.file.push_pre_commit_rollback",
+        )
+        .await
     }
 
     async fn push_request_force(&self, queued: FrontierRequest) {
-        let mut state = self.state.lock().await;
-        let prev_push_count = state.push_count;
-        let should_flush = if self.flush_every != 0 {
-            let next = prev_push_count.checked_add(1).unwrap_or(self.flush_every);
-            if next >= self.flush_every {
-                state.push_count = 0;
-                true
-            } else {
-                state.push_count = next;
-                false
-            }
-        } else {
-            false
-        };
-
-        state.queue.push_back(queued);
-
-        if should_flush {
-            match state.commit_snapshot(&self.storage_dir) {
-                Ok(()) => {}
-                Err(CommitError::PreCommit(err)) => {
-                    state.queue.pop_back();
-                    state.push_count = prev_push_count;
-                    tracing::error!(
-                        target: crate::logging::target::CRAWL,
-                        event = "frontier.file.push_force_pre_commit_rollback",
-                        stage = "pre_commit_rollback",
-                        dir = %self.dir.display(),
-                        error = %err,
-                        "auto-flush failed before commit; rolled back forced push request and push counter"
-                    );
-                    self.health_latch.latch_owned(err);
-                }
-                Err(CommitError::PostCommitSyncUncertain(err)) => {
-                    self.health_latch.latch_owned(err);
-                }
-            }
-        }
+        self.enqueue(
+            queued,
+            false,
+            "frontier.file.push_force_pre_commit_rollback",
+        )
+        .await;
     }
 
     async fn pop_request(&self) -> Option<FrontierRequest> {
         let mut state = self.state.lock().await;
+        self.storage.check_terminal().ok()?;
         state.reclaim_expired_leases(SystemTime::now());
         state.queue.pop_front()
     }
@@ -2353,11 +2510,75 @@ impl Frontier for FileFrontier {
     }
 
     async fn try_lease_request(&self, ttl: Duration) -> Result<Option<FrontierLease>, KumoError> {
-        let mut state = self.state.lock().await;
-        self.health_latch.check()?;
+        let state = Arc::clone(&self.state).lock_owned().await;
+        self.storage.check_health()?;
         let now = SystemTime::now();
+        if self.storage.lease_expiration(now, ttl).is_none()
+            || (state.queue.is_empty() && !state.leases.iter().any(|lease| lease.is_expired(now)))
+        {
+            return Ok(None);
+        }
+        self.transact(state, move |state, storage| storage.lease(state, ttl))
+            .await?
+    }
 
-        let Some((expires_at_ms, expires_at)) = compute_lease_expiration(now, ttl) else {
+    async fn check_health(&self) -> Result<(), KumoError> {
+        self.storage.check_health()
+    }
+
+    async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let lease_id = lease_id.clone();
+        self.transact(state, move |state, storage| {
+            storage.ack_lease(state, &lease_id)
+        })
+        .await?
+    }
+
+    async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let lease_id = lease_id.clone();
+        self.transact(state, move |state, storage| {
+            storage.release_lease(state, &lease_id)
+        })
+        .await?
+    }
+
+    async fn dead_letter(
+        &self,
+        lease_id: &FrontierLeaseId,
+        reason: DeadLetterReason,
+    ) -> Result<(), KumoError> {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let lease_id = lease_id.clone();
+        self.transact(state, move |state, storage| {
+            storage.dead_letter(state, &lease_id, reason)
+        })
+        .await?
+    }
+
+    fn supports_leases(&self) -> bool {
+        true
+    }
+
+    async fn len(&self) -> usize {
+        let mut state = self.state.lock().await;
+        if self.storage.check_terminal().is_err() {
+            return 0;
+        }
+        state.reclaim_expired_leases(SystemTime::now());
+        state.queue.len()
+    }
+
+    async fn flush(&self) -> Result<(), KumoError> {
+        FileFrontier::flush(self).await
+    }
+}
+
+impl FileFrontierStorage {
+    fn lease_expiration(&self, now: SystemTime, ttl: Duration) -> Option<(u64, SystemTime)> {
+        let expiration = compute_lease_expiration(now, ttl);
+        if expiration.is_none() {
             tracing::warn!(
                 target: crate::logging::target::CRAWL,
                 event = "frontier.file.lease_ttl_invalid",
@@ -2366,6 +2587,17 @@ impl Frontier for FileFrontier {
                 ttl_subsec_nanos = ttl.subsec_nanos(),
                 "cannot lease request: lease expiration cannot be represented as a finite millisecond timestamp"
             );
+        }
+        expiration
+    }
+
+    fn lease(
+        &self,
+        state: &mut FrontierState,
+        ttl: Duration,
+    ) -> Result<Option<FrontierLease>, KumoError> {
+        let now = SystemTime::now();
+        let Some((expires_at_ms, expires_at)) = self.lease_expiration(now, ttl) else {
             return Ok(None);
         };
 
@@ -2418,12 +2650,11 @@ impl Frontier for FileFrontier {
         }
     }
 
-    async fn check_health(&self) -> Result<(), KumoError> {
-        self.health_latch.check()
-    }
-
-    async fn ack_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        let mut state = self.state.lock().await;
+    fn ack_lease(
+        &self,
+        state: &mut FrontierState,
+        lease_id: &FrontierLeaseId,
+    ) -> Result<(), KumoError> {
         let removed = state.remove_lease_with_index(lease_id);
 
         match state.commit_snapshot(&self.storage_dir) {
@@ -2451,8 +2682,11 @@ impl Frontier for FileFrontier {
         }
     }
 
-    async fn release_lease(&self, lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        let mut state = self.state.lock().await;
+    fn release_lease(
+        &self,
+        state: &mut FrontierState,
+        lease_id: &FrontierLeaseId,
+    ) -> Result<(), KumoError> {
         let removed_meta =
             if let Some((original_index, lease)) = state.remove_lease_with_index(lease_id) {
                 state.queue.push_back(lease.request);
@@ -2503,12 +2737,12 @@ impl Frontier for FileFrontier {
         }
     }
 
-    async fn dead_letter(
+    fn dead_letter(
         &self,
+        state: &mut FrontierState,
         lease_id: &FrontierLeaseId,
         reason: DeadLetterReason,
     ) -> Result<(), KumoError> {
-        let mut state = self.state.lock().await;
         let removed = if let Some((index, lease)) = state.remove_lease_with_index(lease_id) {
             state.dead_letters.push(StoredDeadLetter {
                 id: lease.id.to_string(),
@@ -2546,19 +2780,5 @@ impl Frontier for FileFrontier {
                 Err(err)
             }
         }
-    }
-
-    fn supports_leases(&self) -> bool {
-        true
-    }
-
-    async fn len(&self) -> usize {
-        let mut state = self.state.lock().await;
-        state.reclaim_expired_leases(SystemTime::now());
-        state.queue.len()
-    }
-
-    async fn flush(&self) -> Result<(), KumoError> {
-        FileFrontier::flush(self).await
     }
 }

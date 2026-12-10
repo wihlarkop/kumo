@@ -54,9 +54,10 @@ layout and migration API below apply to unreleased `main`.
 ### Format v2 on unreleased main
 
 `FileFrontier::open` takes a cooperative exclusive OS lock on `frontier.lock` for
-the lifetime of the instance. Drop the frontier before reopening the same
-directory. Keep the lock file and directory in place while an instance is
-running. Older Kumo versions ignore the lock and must stay off the v2 directory.
+the lifetime of the instance and its outstanding persistence transactions.
+Reopen the same directory after the instance and all outstanding transactions
+release the lock. Keep the lock file and directory in place during that time.
+Older Kumo versions ignore the lock and must stay off the v2 directory.
 A fresh open creates the lock file. The first flush or lease transition creates
 the first committed snapshot.
 
@@ -84,6 +85,40 @@ space for two retained snapshots plus a full new snapshot and manifest staging
 files during a flush. Interrupted commits and failed cleanup can leave extra
 files on disk.
 
+### Async persistence and cancellation
+
+Async calls that persist state require an active Tokio runtime. This includes
+explicit flushes, pushes that reach the automatic flush threshold, leases
+that select a request, and lease settlement calls. Settling an absent lease ID
+still commits the current snapshot. Without a Tokio runtime, a call that
+requires persistence records a store error before changing state.
+`check_health()` reports errors from entry points whose signatures return a
+boolean, an option, or no value. RAM-only paths, such as below-threshold pushes,
+duplicate pushes, empty lease polls, and state inspection, can run without
+Tokio. `FileFrontier::open` and offline `FileFrontier::migrate_legacy` are
+synchronous, including any recovery writes they perform.
+
+Each instance admits one persistence transaction at a time. Calls wait
+asynchronously for the state guard before submitting work to Tokio's blocking
+pool. The blocking transaction owns the guard and directory lock through
+mutation, snapshot construction, filesystem sync and publication, rollback or
+finalization, and health updates. RAM-only operations share the same state
+guard. A stalled write or a saturated blocking pool can delay other operations
+on that instance.
+
+Canceling a call before submission leaves the persistence operation untouched.
+Once submitted, it can commit even if the caller never receives the result.
+A lost reply can hide a committed enqueue, flush, or lease settlement. Retrying
+an ambiguous enqueue can add another request. A committed lease whose reply was
+lost is eligible for reclamation through later expiry processing or reopen.
+
+Runtime shutdown can discard a queued transaction before mutation and record
+a store error. A started transaction can outlive its caller. A runtime
+shutdown timeout stops waiting while the worker can still be running. The worker keeps the directory
+locked while it can write. Dropping a frontier performs no implicit flush or
+synchronous join. Await the engine's cooperative shutdown path for its final
+flush. A hard abort can skip scheduler cleanup and the final flush.
+
 ### Failures and durability
 
 | Failure point | Effect |
@@ -91,10 +126,22 @@ files on disk.
 | Before manifest replacement | The previous generation stays authoritative. The operation restores any queue, deduplication, lease, or counter changes it made and records the error. Earlier buffered pushes stay in memory. |
 | After manifest replacement, during directory sync | The new generation is visible and in-memory state follows it. The operation records the sync error, skips cleanup, and withholds any newly created lease. |
 
-`check_health()` reports a recorded error without clearing it. An explicit
-`flush()` that successfully commits the current state returns and clears the prior
-recorded error. Stop and inspect persistence errors before resuming work,
-especially when the manifest replacement already took effect.
+`check_health()` reports a recorded error without clearing it or accessing disk.
+An explicit `flush()` that successfully commits the current state returns and
+clears the prior recorded error when its caller observes completion. If the caller drops the
+future before observing completion, the prior error stays latched. A completed
+flush with a prior error retains the state guard and directory lock while its
+future remains live and unpolled. Other operations that need the guard wait
+until the future is polled to completion or dropped.
+
+A persistence panic after work begins marks the instance terminal before
+releasing the state guard. A panic during submission also fails the instance
+closed. Health reports the terminal error, mutations and flushes are rejected,
+and `state()` returns the counts from before the failed operation.
+Drop the instance and reopen the directory after its lock is released to
+recover from the authoritative manifest. Stop and inspect persistence errors
+before resuming work, especially when the manifest replacement already took
+effect.
 
 On supported local filesystems the manifest switch separates process-crash
 recovery from incomplete writes. On Unix, directory sync before and after the
