@@ -8,7 +8,7 @@ description: Install kumo and write your first Rust web spider in minutes - step
 
 - **Rust 1.94+** (stable toolchain, Rust 2024 edition) declared in `Cargo.toml` (`rust-version = "1.94"`) for core `kumo` and standard features (isolated downstream consumer smoke and minimum-toolchain verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA)
   - **Optional `stealth` feature:** In published `kumo 0.5.0`, the manifest requires `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"` (locked at `5.3.0` and `GPL-3.0` `2.2.6` in the `kumo-v0.5.0` repository `Cargo.lock`); because all compatible `wreq 5.x` and `wreq-util 2.x` releases are yanked on crates.io, Cargo's dependency resolver will not select them in a fresh downstream project without an existing lockfile pinning those versions. On `main` (unreleased), `stealth` requires non-yanked `wreq = "^0.16.5"` and `wreq-util = "^0.2.1"` (`Apache-2.0`), which declare `rust-version = "1.98"` (target MSRV **Rust 1.98+**, pending isolated downstream verification), plus **cmake** and **nasm** to build BoringSSL.
-  - **`derive` feature (`kumo-derive`):** `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)). Target `kumo`'s Rust **1.94+** MSRV. In published `kumo 0.5.0` (`kumo-derive 0.1.3`), generated macro code emits `::async_trait::async_trait` (and `::serde_json::*` when `llm_fallback` is used), so keep `async-trait` (and `serde_json` for `llm_fallback`) in direct `[dependencies]`. On unreleased `main` (candidate `kumo 0.6.0` / `kumo-derive 0.2.0`), [#189](https://github.com/wihlarkop/kumo/pull/189) routed macro expansion through `::kumo::__private`, so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]` (`impl Spider` still uses `#[async_trait::async_trait]`).
+  - **`derive` feature (`kumo-derive`):** `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (publication compatibility blocker tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)). Target `kumo`'s Rust **1.94+** MSRV. In published `kumo 0.5.0` (`kumo-derive 0.1.3`), generated macro code emits `::async_trait::async_trait` (and `::serde_json::*` when `llm_fallback` is used), so keep `async-trait` (and `serde_json` for `llm_fallback`) in direct `[dependencies]`. On unreleased `main` (planned coordinated `kumo 0.6.0` / `kumo-derive 0.2.0`), [#189](https://github.com/wihlarkop/kumo/pull/189) routed macro expansion through `::kumo::__private`, so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]` (`impl Spider` still uses `#[async_trait::async_trait]`).
 - `tokio` runtime
 - `async-trait` crate (for `impl Spider`)
 
@@ -40,19 +40,21 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-### Unreleased `main` (candidate `kumo 0.6.0` / `kumo-derive 0.2.0`)
+### Unreleased `main` (Pinned Revision; Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
 
-To test unreleased `main` features before the next crates.io release (for example, `stealth` on `wreq 0.16.5`, expanded `#[derive(Extract)]` types, or `#189` macro hygiene without direct `serde_json`):
+To test unreleased `main` features before the next crates.io release (for example, expanded `#[derive(Extract)]` types or `#189` macro hygiene without direct `serde_json`):
 
 ```toml
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", features = ["derive"] }
+kumo = { git = "https://github.com/wihlarkop/kumo", rev = "2b1987fb6536e83ab9d4344d8d67b3bf382402c1", features = ["derive"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-`kumo` (`0.5.0` on crates.io) and its companion procedural-macro crate `kumo-derive` (`0.1.3` on crates.io) are versioned and published independently. Enabling `features = ["derive"]` on `kumo` selects the compatible `kumo-derive` release and re-exports the `Extract` derive macro in `kumo::prelude::*`. Standalone downstream consumer verification of these installation recipes is tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and deferred to final QA.
+Note: `features = ["derive"]` does **not** enable `stealth`. Using `stealth` on `main` requires adding `"stealth"` to `features`, installing `cmake` and `nasm`, and targeting **Rust 1.98+**.
+
+`kumo` (`0.5.0` on crates.io and in `main`'s manifest) and its companion procedural-macro crate `kumo-derive` (`0.1.3` on crates.io and in `main`'s manifest) are versioned and published independently. Enabling `features = ["derive"]` on `kumo` selects the compatible `kumo-derive` release and re-exports the `Extract` derive macro in `kumo::prelude::*`. Standalone downstream consumer verification of these installation recipes remains **unverified** (including for recipes that omit `stealth`) and is tracked in [#128](https://github.com/wihlarkop/kumo/issues/128), deferred to final QA.
 
 For optional features (database stores, browser mode, LLM extraction) and notes on published `0.5.0` versus unreleased `main` additions and compatibility changes, see [Feature Flags](feature-flags.md).
 

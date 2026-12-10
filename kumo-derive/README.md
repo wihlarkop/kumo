@@ -6,13 +6,14 @@ Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) — generat
 
 ## Version & Compatibility Status
 
-- **Latest published crates.io release:** `kumo 0.5.0` with `kumo-derive 0.1.3`.
+- **Latest published crates.io release:** `kumo 0.5.0` with `kumo-derive 0.1.3` (these are also the versions currently declared in `main`'s manifests).
   - Supports `String` and `Option<String>` fields.
   - Macro expansion emits `::async_trait::async_trait` and (for `llm_fallback`) `::serde_json::*`, so published `0.5.0` consumers must keep `async-trait` (and `serde_json` when using `llm_fallback`) in direct `[dependencies]`.
-- **Unreleased `main` (candidate `kumo 0.6.0` / `kumo-derive 0.2.0`):**
+- **Unreleased `main` (planned coordinated `kumo 0.6.0` / `kumo-derive 0.2.0` release):**
   - Adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs.
   - Macro expansion now routes `async_trait` and `serde_json` through `::kumo::__private` ([#189](https://github.com/wihlarkop/kumo/pull/189)), so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]`.
-  - `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)); target `kumo`'s Rust **1.94+** MSRV.
+  - `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains (publication compatibility blocker tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)); target `kumo`'s Rust **1.94+** MSRV.
+  - Fresh downstream consumer resolution and MSRV verification remain unverified (deferred to final QA under [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136)), including for recipes that omit `stealth`.
 
 ## Installation
 
@@ -28,11 +29,11 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-### Unreleased `main` (Candidate `kumo 0.6.0` / `kumo-derive 0.2.0`)
+### Unreleased `main` (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
 
 ```toml
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", features = ["derive"] }
+kumo = { git = "https://github.com/wihlarkop/kumo", rev = "2b1987fb6536e83ab9d4344d8d67b3bf382402c1", features = ["derive"] }
 async-trait = "0.1" # needed if your crate implements `#[async_trait::async_trait] impl Spider`
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
@@ -61,7 +62,7 @@ struct BookSummary {
 }
 ```
 
-### Unreleased `main` (Candidate `kumo-derive 0.2.0`)
+### Unreleased `main` (Planned `kumo-derive 0.2.0`)
 
 On `main`, `#[derive(Extract)]` also supports numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs:
 
@@ -136,7 +137,7 @@ struct Product {
 ## Field types
 
 - **Published `kumo 0.5.0` (`kumo-derive 0.1.3`):** `String` (`unwrap_or_default()`) and `Option<String>` (`None` when not found).
-- **Unreleased `main` (candidate `kumo-derive 0.2.0`):**
+- **Unreleased `main` (planned `kumo-derive 0.2.0`):**
   - `String` — uses `unwrap_or_default()` on missing matches (empty string when not found)
   - Numeric scalars (`i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`) — parses the extracted string with `FromStr`; missing or invalid values return `KumoError`
   - `bool` — parses `true` or `false` with `FromStr`

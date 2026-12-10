@@ -11,7 +11,7 @@ description: kumo is an async web crawling and extraction framework for Rust —
 
 **Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
 
-**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, enforce robots and politeness policies, extract structured, semi-structured, or unstructured data, and write results to files, databases, or cloud object storage.
+**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply existing scheduling/preflight robots and politeness policies (redirect-hop and backend parity tracked in [#132](https://github.com/wihlarkop/kumo/issues/132)), extract structured, semi-structured, or unstructured data, and write results to files, databases, or cloud object storage.
 
 ## Capabilities at a Glance
 
@@ -19,7 +19,7 @@ description: kumo is an async web crawling and extraction framework for Rust —
 - **Extraction (Structured, Semi-Structured & Unstructured):**
   - *Structured:* `#[derive(Extract)]` (`derive`), JSONPath (`jsonpath`), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama`).
   - *Semi-structured:* CSS selectors (`res.css(...)`) and XPath (`xpath`) for HTML/XML.
-  - *Unstructured:* raw text/bytes (`res.text()`, `res.body()`, `el.text()`), regex (`res.re(...)`, `el.re_first(...)`), and free-form LLM extraction.
+  - *Unstructured:* raw text or binary response access (`res.text() -> Option<&str>`, `res.bytes() -> &[u8]`), element text (`el.text()`), regex (`res.re(...)`, `el.re_first(...)`), and schema-guided LLM extraction from unstructured source content.
 - **Storage, Frontiers & Observability:** `JsonlStore`, `JsonStore`, `CsvStore`, `StdoutStore`, `PostgresStore`, `SqliteStore`, `MySqlStore`, `CloudStore`, `FileFrontier` (`persistence`), `RedisFrontier` (`redis-frontier`), headless Chromium (`browser`), TLS/HTTP2 spoofing (`stealth`), `CrawlEvent`, `CrawlHook`, `CrawlReport`, and OpenTelemetry (`otel`).
 
 > **Benchmarks:** Methodology and harness scripts live in [`benchmark/`](https://github.com/wihlarkop/kumo/tree/main/benchmark). Historical cross-framework snapshot numbers conflicted with the committed local baseline and are undergoing provenance reconciliation in [#101](https://github.com/wihlarkop/kumo/issues/101).
@@ -36,7 +36,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV/resolver caveats, and the difference between published `kumo 0.5.0` and unreleased `main`.
+Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification remain unverified and are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136), deferred to final QA, including for recipes that omit `stealth`). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV/resolver caveats, and the difference between published `kumo 0.5.0` and unreleased `main`.
 
 ## 30-Second Example
 

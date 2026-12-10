@@ -12,7 +12,7 @@
 
 **Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
 
-**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, respect robots and politeness policies, extract structured, semi-structured, or unstructured data, and persist results to files, databases, or object storage.
+**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply existing scheduling/preflight robots and politeness policies (redirect-hop and backend parity tracked in [#132](https://github.com/wihlarkop/kumo/issues/132)), extract structured, semi-structured, or unstructured data, and persist results to files, databases, or object storage.
 
 ## Capabilities
 
@@ -26,7 +26,7 @@
 ### Extraction (Structured, Semi-Structured & Unstructured)
 - **Structured** — `#[derive(Extract)]` macro (`derive` feature), JSONPath (`jsonpath` feature), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama` features)
 - **Semi-structured** — CSS selectors (`res.css(...)` via `scraper`) and XPath selectors (`xpath` feature) for HTML/XML documents
-- **Unstructured** — raw response text/bytes (`res.text()`, `res.body()`), element text (`el.text()`), regex extraction (`res.re(...)`, `el.re_first(...)`), and free-form LLM extraction
+- **Unstructured** — raw text or binary response access (`res.text() -> Option<&str>`, `res.bytes() -> &[u8]`), element text (`el.text()`), regex extraction (`res.re(...)`, `el.re_first(...)`), and schema-guided LLM extraction from unstructured source content
 
 ### Storage, Frontiers & Observability
 - **Pluggable stores & pipelines** — `JsonlStore`, `JsonStore`, `CsvStore`, `StdoutStore`, `PostgresStore`, `SqliteStore`, `MySqlStore`, `CloudStore` (S3, GCS, Azure), and item pipelines (`FilterPipeline`, `RequireFields`, `DropDuplicates`)
@@ -62,10 +62,10 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-> **Published `0.5.0` vs. Unreleased `main` (Candidate `0.6.0`):**
-> - **Crates.io releases:** `kumo 0.5.0` and `kumo-derive 0.1.3` are the latest published versions. Candidate `kumo 0.6.0` / `kumo-derive 0.2.0` on `main` are **unreleased**.
-> - **MSRV & downstream QA:** Core `kumo` declares `rust-version = "1.94"`. Standalone downstream consumer smoke and MSRV verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA.
-> - **`kumo-derive` capabilities & hygiene:** Published `kumo-derive 0.1.3` supports `String` and `Option<String>` fields and requires direct `async-trait` (plus `serde_json` for `llm_fallback`). On unreleased `main` (candidate `0.2.0`), `#[derive(Extract)]` adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs, and routes macro expansions through `kumo::__private` so `serde_json` is no longer needed in direct `[dependencies]` (`impl Spider` still uses `#[async_trait::async_trait]`). `kumo-derive/Cargo.toml` still declares `rust-version = "1.85"` while `main` uses Rust 1.88+ `if let` chains (tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)).
+> **Published `0.5.0` vs. Unreleased `main` (Planned `0.6.0`):**
+> - **Crates.io & manifest versions:** `kumo 0.5.0` and `kumo-derive 0.1.3` are the latest published crates.io releases (and are still the versions declared in `main`'s manifests). Coordinated `kumo 0.6.0` / `kumo-derive 0.2.0` releases are **planned** and unreleased.
+> - **MSRV & downstream QA:** Core `kumo` declares `rust-version = "1.94"`. Standalone downstream consumer smoke and MSRV verification remain **unverified** (tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA), including for recipes that omit `stealth`.
+> - **`kumo-derive` capabilities & hygiene:** Published `kumo-derive 0.1.3` supports `String` and `Option<String>` fields and requires direct `async-trait` (plus `serde_json` for `llm_fallback`). On unreleased `main` (planned `0.2.0`), `#[derive(Extract)]` adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs, and routes macro expansions through `kumo::__private` ([#189](https://github.com/wihlarkop/kumo/pull/189)) so `serde_json` is no longer needed in direct `[dependencies]` (`impl Spider` still uses `#[async_trait::async_trait]`). `kumo-derive/Cargo.toml` still declares `rust-version = "1.85"` while `main` uses Rust 1.88+ `if let` chains (publication compatibility blocker tracked in [#161](https://github.com/wihlarkop/kumo/issues/161)).
 > - **Optional `stealth` feature:** Published `kumo 0.5.0` requires `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"`, whose compatible crates.io releases are yanked; fresh downstream resolution of `kumo = { version = "0.5", features = ["stealth"] }` will fail without an existing lockfile pinning them. On unreleased `main`, `stealth` uses non-yanked `wreq = "^0.16.5"` and `wreq-util = "^0.2.1"` (`Apache-2.0`), targets **Rust 1.98+**, and requires `cmake` and `nasm`.
 > - **See [Getting Started](https://kumo.wihlarkop.com/getting-started/) and [Feature Flags](https://kumo.wihlarkop.com/feature-flags/)** for full recipes, `object_store` version alignment, and `main` migration notes.
 
