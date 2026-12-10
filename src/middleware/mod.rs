@@ -103,11 +103,11 @@ impl FetchRequest {
         &self.url
     }
 
-    pub(super) fn proxy_assignment(&self) -> Option<&proxy::ProxyAssignmentGuard> {
+    fn proxy_assignment(&self) -> Option<&proxy::ProxyAssignmentGuard> {
         self.proxy_assignment.as_ref()
     }
 
-    pub(super) fn set_proxy_assignment(&mut self, assignment: Option<proxy::ProxyAssignmentGuard>) {
+    fn set_proxy_assignment(&mut self, assignment: Option<proxy::ProxyAssignmentGuard>) {
         self.proxy_assignment = assignment;
     }
 
