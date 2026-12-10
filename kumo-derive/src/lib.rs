@@ -69,6 +69,15 @@ enum ScalarKind {
     Float,
 }
 
+fn json_schema_type(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::String => "string",
+        ValueKind::Scalar(ScalarKind::Bool) => "boolean",
+        ValueKind::Scalar(ScalarKind::Int) => "integer",
+        ValueKind::Scalar(ScalarKind::Float) => "number",
+    }
+}
+
 fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let Data::Struct(data) = &input.data else {
@@ -201,6 +210,12 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
             .filter_map(|fi| {
                 fi.args.llm_fallback.as_ref().map(|hint_opt| {
                     let field_str = fi.name.to_string();
+                    let schema_type = match fi.kind {
+                        FieldKind::Required(kind) | FieldKind::Optional(kind) => {
+                            json_schema_type(kind)
+                        }
+                        _ => "string",
+                    };
                     let hint = hint_opt
                         .as_ref()
                         .map(|s| s.value())
@@ -208,7 +223,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     quote! {
                         props.insert(
                             #field_str.to_string(),
-                            ::kumo::__private::serde_json::json!({ "type": "string", "description": #hint }),
+                            ::kumo::__private::serde_json::json!({ "type": #schema_type, "description": #hint }),
                         );
                     }
                 })
@@ -235,12 +250,59 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 if fi.args.llm_fallback.is_some() {
                     let field_str = fi.name.to_string();
                     let var = quote::format_ident!("__field_{}", fi.name);
+                    let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
+                    let conversion = match fi.kind {
+                        FieldKind::Required(ValueKind::String)
+                        | FieldKind::Optional(ValueKind::String) => quote! {
+                            __llm_json.get(#field_str)
+                                .and_then(|__value| __value.as_str().map(|__value| __value.to_string()))
+                        },
+                        FieldKind::Required(ValueKind::Scalar(ScalarKind::Bool))
+                        | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Bool)) => quote! {
+                            __llm_json.get(#field_str).and_then(|__value| {
+                                __value.as_bool()
+                                    .map(|__value| __value.to_string())
+                                    .or_else(|| __value.as_str().map(|__value| __value.to_string()))
+                            })
+                        },
+                        FieldKind::Required(ValueKind::Scalar(ScalarKind::Int))
+                        | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Int)) => quote! {
+                            __llm_json.get(#field_str).and_then(|__value| {
+                                __value.as_number()
+                                    .and_then(|__number| {
+                                        // Only integer-backed Number values are accepted. serde_json's
+                                        // default Number cannot preserve arbitrary i128/u128 JSON precision.
+                                        __number.as_i128()
+                                            .map(|__number| __number.to_string())
+                                            .or_else(|| __number.as_u128().map(|__number| __number.to_string()))
+                                    })
+                                    .or_else(|| __value.as_str().map(|__value| __value.to_string()))
+                            })
+                        },
+                        FieldKind::Required(ValueKind::Scalar(ScalarKind::Float))
+                        | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Float)) => quote! {
+                            __llm_json.get(#field_str).and_then(|__value| {
+                                __value.as_number()
+                                    .map(|__number| __number.to_string())
+                                    .or_else(|| __value.as_str().map(|__value| __value.to_string()))
+                            })
+                        },
+                        _ => quote! { ::std::option::Option::None },
+                    };
+                    let source_mark = if matches!(
+                        fi.kind,
+                        FieldKind::Required(ValueKind::Scalar(ScalarKind::Float))
+                            | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Float))
+                    ) {
+                        quote! { if #var.is_some() { #from_llm = true; } }
+                    } else {
+                        quote! {}
+                    };
                     Some(quote! {
                         if #var.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true) {
-                            #var = __llm_json.get(#field_str)
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| s.to_string());
+                            #var = (#conversion)
+                                .filter(|s| !s.trim().is_empty());
+                            #source_mark
                         }
                     })
                 } else {
@@ -269,6 +331,22 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
         quote! {}
     };
 
+    let llm_source_flags: Vec<TokenStream2> = field_infos
+        .iter()
+        .filter(|fi| {
+            fi.args.llm_fallback.is_some()
+                && matches!(
+                    fi.kind,
+                    FieldKind::Required(ValueKind::Scalar(ScalarKind::Float))
+                        | FieldKind::Optional(ValueKind::Scalar(ScalarKind::Float))
+                )
+        })
+        .map(|fi| {
+            let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
+            quote! { let mut #from_llm = false; }
+        })
+        .collect();
+
     // Generate struct construction expressions.
     let struct_fields: Vec<TokenStream2> = field_infos
         .iter()
@@ -285,8 +363,26 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 }
                 FieldKind::Optional(ValueKind::String) => quote! { #field_name: #var },
                 FieldKind::Vec(ValueKind::String) => quote! { #field_name: #var },
-                FieldKind::Required(ValueKind::Scalar(_)) => {
+                FieldKind::Required(ValueKind::Scalar(scalar)) => {
                     let type_name = type_name(&fi.ty);
+                    let field_ty = &fi.ty;
+                    let finite_check = if scalar == ScalarKind::Float
+                        && fi.args.llm_fallback.is_some()
+                    {
+                        let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
+                        quote! {
+                            if #from_llm && !__parsed.is_finite() {
+                                return ::std::result::Result::Err(
+                                    ::kumo::error::KumoError::parse_msg(::std::format!(
+                                        "LLM fallback for field `{}` must be finite",
+                                        ::std::stringify!(#field_name),
+                                    ))
+                                );
+                            }
+                        }
+                    } else {
+                        quote! {}
+                    };
                     let default = fi.args.default_val.as_ref().map(|default| {
                         quote! { .or_else(|| ::std::option::Option::Some(#default.to_string())) }
                     });
@@ -301,7 +397,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                                         #type_name,
                                     )
                                 ))?;
-                            __raw.parse().map_err(|__err| {
+                            let __parsed = __raw.parse::<#field_ty>().map_err(|__err| {
                                 ::kumo::error::KumoError::parse_msg(::std::format!(
                                     "failed to parse field `{}` as {} from {:?}: {}",
                                     ::std::stringify!(#field_name),
@@ -310,15 +406,36 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                                     __err,
                                 ))
                             })?
+                            ;
+                            #finite_check
+                            __parsed
                         }
                     }
                 }
-                FieldKind::Optional(ValueKind::Scalar(_)) => {
+                FieldKind::Optional(ValueKind::Scalar(scalar)) => {
                     let type_name = option_inner_type_name(&fi.ty);
+                    let inner_ty = container_inner_type(&fi.ty);
+                    let finite_check = if scalar == ScalarKind::Float
+                        && fi.args.llm_fallback.is_some()
+                    {
+                        let from_llm = quote::format_ident!("__kumo_llm_source_{}", fi.name);
+                        quote! {
+                            if #from_llm && !__parsed.is_finite() {
+                                return ::std::result::Result::Err(
+                                    ::kumo::error::KumoError::parse_msg(::std::format!(
+                                        "LLM fallback for field `{}` must be finite",
+                                        ::std::stringify!(#field_name),
+                                    ))
+                                );
+                            }
+                        }
+                    } else {
+                        quote! {}
+                    };
                     quote! {
                         #field_name: match #var {
                             ::std::option::Option::Some(__raw) => {
-                                ::std::option::Option::Some(__raw.parse().map_err(|__err| {
+                                let __parsed = __raw.parse::<#inner_ty>().map_err(|__err| {
                                     ::kumo::error::KumoError::parse_msg(::std::format!(
                                         "failed to parse field `{}` as {} from {:?}: {}",
                                         ::std::stringify!(#field_name),
@@ -326,7 +443,9 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                                         __raw,
                                         __err,
                                     ))
-                                })?)
+                                })?;
+                                #finite_check
+                                ::std::option::Option::Some(__parsed)
                             }
                             ::std::option::Option::None => ::std::option::Option::None,
                         }
@@ -414,6 +533,7 @@ fn impl_extract(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 llm: ::std::option::Option<&dyn ::kumo::llm::client::LlmClient>,
             ) -> ::std::result::Result<Self, ::kumo::error::KumoError> {
                 #(#sync_extraction)*
+                #(#llm_source_flags)*
                 #llm_block
                 ::std::result::Result::Ok(#name {
                     #(#struct_fields),*
