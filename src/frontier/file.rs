@@ -1952,8 +1952,8 @@ impl FileFrontier {
                 best_effort_remove_owned(tmp_path, "fresh_dir_gen1_tmp");
             }
 
-            return Ok(Self {
-                state: Mutex::new(FrontierState {
+            return Ok(Self::from_state(
+                FrontierState {
                     queue: VecDeque::new(),
                     leases: Vec::new(),
                     dead_letters: Vec::new(),
@@ -1965,13 +1965,11 @@ impl FileFrontier {
                         generation: 0,
                         next_generation: 1,
                     },
-                }),
-                dir: requested_dir,
-                storage_dir: dir,
-                flush_every: DEFAULT_FLUSH_EVERY,
-                health_latch: HealthLatch::new(),
-                _lock_file: lock_file,
-            });
+                },
+                requested_dir,
+                dir,
+                lock_file,
+            ));
         }
 
         // Valid Format v2 directory with authoritative `manifest.json`.
@@ -2047,17 +2045,31 @@ impl FileFrontier {
                 })?;
         }
 
-        Ok(Self {
-            state: Arc::new(Mutex::new(frontier_state)),
+        Ok(Self::from_state(
+            frontier_state,
+            requested_dir,
+            dir,
+            lock_file,
+        ))
+    }
+
+    fn from_state(
+        state: FrontierState,
+        dir: PathBuf,
+        storage_dir: PathBuf,
+        lock_file: fs::File,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(state)),
             storage: Arc::new(FileFrontierStorage {
-                dir: requested_dir,
-                storage_dir: dir,
+                dir,
+                storage_dir,
                 health_latch: HealthLatch::new(),
                 terminal_counts: OnceLock::new(),
                 _lock_file: lock_file,
             }),
             flush_every: DEFAULT_FLUSH_EVERY,
-        })
+        }
     }
 
     /// Explicitly migrate a stopped legacy v1 frontier directory offline into a
