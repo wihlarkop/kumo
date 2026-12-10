@@ -197,7 +197,8 @@ jobs:
                 else
                   printf 'unavailable'
                 fi
-              }              ci194_started=$SECONDS
+              }
+              ci194_started=$SECONDS
               ci194_finish() {
                 ci194_status=$1
                 trap - EXIT INT TERM
@@ -317,7 +318,8 @@ jobs:
                 else
                   printf 'unavailable'
                 fi
-              }              ci194_started=$SECONDS
+              }
+              ci194_started=$SECONDS
               ci194_finish() {
                 ci194_status=$1
                 trap - EXIT INT TERM
