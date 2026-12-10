@@ -84,7 +84,9 @@ impl CrawlEngine {
             concurrency,
             self.request_timeout,
             USER_AGENT,
-        );
+        )
+        .with_response_read_timeout(self.response_read_timeout)
+        .with_max_response_bytes(self.max_response_bytes);
         let client = build_http_client(&client_policy, self.http_client_builder)?;
         let fetcher = build_raw_fetcher(FetcherArgs {
             fetcher_override: self.fetcher_override,
@@ -595,7 +597,10 @@ impl CrawlEngine {
                                     scheduler.release(&scheduled).await?;
                                     return Err(e);
                                 }
-                                ErrorPolicy::Retry(max) if queued.retry_count < max => {
+                                ErrorPolicy::Retry(max)
+                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge
+                                        && queued.retry_count < max =>
+                                {
                                     observer
                                         .notify_with(|| crate::events::CrawlEvent::RequestRetried {
                                             spider: spider.name().to_string(),
@@ -643,7 +648,9 @@ impl CrawlEngine {
                                         continue;
                                     }
                                 }
-                                ErrorPolicy::Retry(_) => {
+                                ErrorPolicy::Retry(_)
+                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge =>
+                                {
                                     if !retry_exhausted_recorded {
                                         stats_vec[spider_idx].record_retry_exhausted(domain);
                                         #[cfg(feature = "otel")]
@@ -669,7 +676,7 @@ impl CrawlEngine {
                                         "request.retry_exhausted"
                                     );
                                 }
-                                ErrorPolicy::Skip => {
+                                ErrorPolicy::Retry(_) | ErrorPolicy::Skip => {
                                     tracing::warn!(
                                         target: target::REQUEST,
                                         event = event::REQUEST_SKIP,

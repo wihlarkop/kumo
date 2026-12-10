@@ -92,6 +92,8 @@ reqwest = { version = "0.13.4", default-features = false, features = [
 url     = "2.5.9"
 bytes   = "1.11.1"
 httpdate = "1.0.3"
+encoding_rs = "0.8.35"
+mime    = "0.3.17"
 
 # HTML parsing & scraping
 scraper = { version = "0.27.0", default-features = false, features = ["atomic"] }

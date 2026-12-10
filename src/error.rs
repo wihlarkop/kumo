@@ -11,6 +11,7 @@ pub enum KumoErrorKind {
     Llm,
     Browser,
     HttpStatus,
+    ResponseTooLarge,
     Hook,
 }
 
@@ -53,6 +54,19 @@ pub enum KumoError {
     #[error("HTTP {status} from {url}")]
     HttpStatus { status: u16, url: String },
 
+    /// Returned by `HttpFetcher` when a decoded HTTP response entity body
+    /// exceeds the configured `max_response_bytes` limit.
+    #[error(
+        "response body from {url} (HTTP {status}) exceeded {limit} decoded bytes{}",
+        received.map_or_else(String::new, |n| format!(" (received {n} bytes)"))
+    )]
+    ResponseTooLarge {
+        url: String,
+        status: u16,
+        limit: usize,
+        received: Option<u64>,
+    },
+
     #[error("hook error: {0}")]
     Hook(String),
 }
@@ -83,6 +97,7 @@ impl KumoError {
             Self::Llm(_) => KumoErrorKind::Llm,
             Self::Browser(_) => KumoErrorKind::Browser,
             Self::HttpStatus { .. } => KumoErrorKind::HttpStatus,
+            Self::ResponseTooLarge { .. } => KumoErrorKind::ResponseTooLarge,
             Self::Hook(_) => KumoErrorKind::Hook,
         }
     }
@@ -106,13 +121,29 @@ impl KumoError {
         }
     }
 
+    pub fn response_too_large(
+        url: impl Into<String>,
+        status: u16,
+        limit: usize,
+        received: Option<u64>,
+    ) -> Self {
+        Self::ResponseTooLarge {
+            url: url.into(),
+            status,
+            limit,
+            received,
+        }
+    }
+
     pub fn hook(message: impl Into<String>) -> Self {
         Self::Hook(message.into())
     }
 
     pub fn status_code(&self) -> Option<u16> {
         match self {
-            Self::HttpStatus { status, .. } => Some(*status),
+            Self::HttpStatus { status, .. } | Self::ResponseTooLarge { status, .. } => {
+                Some(*status)
+            }
             Self::Fetch(err) => err.status().map(|status| status.as_u16()),
             _ => None,
         }
@@ -120,7 +151,7 @@ impl KumoError {
 
     pub fn url(&self) -> Option<&str> {
         match self {
-            Self::HttpStatus { url, .. } => Some(url),
+            Self::HttpStatus { url, .. } | Self::ResponseTooLarge { url, .. } => Some(url),
             Self::Fetch(err) => err.url().map(|url| url.as_str()),
             Self::InvalidUrl(url) | Self::DomainNotAllowed(url) => Some(url.as_str()),
             _ => None,
@@ -180,6 +211,7 @@ impl KumoErrorKind {
             Self::Llm => "llm",
             Self::Browser => "browser",
             Self::HttpStatus => "http_status",
+            Self::ResponseTooLarge => "response_too_large",
             Self::Hook => "hook",
         }
     }

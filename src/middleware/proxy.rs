@@ -315,6 +315,18 @@ impl ProxyRotator {
             state.cooldown_until = Some(Instant::now() + cooldown.duration);
         }
     }
+
+    fn release_neutral_assignment(&self, assignment: ProxyAssignment) {
+        let Some(trial_generation) = assignment.trial_generation else {
+            return;
+        };
+        let mut health = self.health.lock().expect("proxy health lock poisoned");
+        if let Some(state) = health.stats.get_mut(&assignment.proxy)
+            && state.active_trial == Some(trial_generation)
+        {
+            state.active_trial = None;
+        }
+    }
 }
 
 #[async_trait]
@@ -352,13 +364,20 @@ impl Middleware for ProxyRotator {
         Ok(())
     }
 
-    async fn on_fetch_error(&self, request: &FetchRequest, _error: &KumoError) {
+    async fn on_fetch_error(&self, request: &FetchRequest, error: &KumoError) {
         if let Some(assignment) = self.take_assignment(request) {
-            self.record_failure(assignment);
+            if matches!(error, KumoError::ResponseTooLarge { .. }) {
+                self.release_neutral_assignment(assignment);
+            } else {
+                self.record_failure(assignment);
+            }
         }
     }
 
-    async fn on_error(&self, url: &str, _error: &KumoError) {
+    async fn on_error(&self, url: &str, error: &KumoError) {
+        if matches!(error, KumoError::ResponseTooLarge { .. }) {
+            return;
+        }
         if let Some(assignment) = self.take_assignment_by_url(url) {
             self.record_failure(assignment);
         }
