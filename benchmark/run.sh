@@ -4,6 +4,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+INHERITED_TARGET_URL="${TARGET_URL-}"
+INHERITED_TARGET_URLS="${TARGET_URLS-}"
+INHERITED_ITEMS_PER_PAGE="${ITEMS_PER_PAGE-}"
+INHERITED_TOTAL_PAGES="${TOTAL_PAGES-}"
+INHERITED_STORE_MODE="${STORE_MODE-}"
+INHERITED_SCALE_MODE="${SCALE_MODE-}"
+INHERITED_SOAK_MODE="${SOAK_MODE-}"
+INHERITED_REALISTIC_MODE="${REALISTIC_MODE-}"
+
 RUNS=3
 LOCAL=false
 SCALE=false
@@ -41,7 +50,49 @@ if ! [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] \
     exit 2
 fi
 
+CLASSIC_MODE=false
+if ! $SCALE && [[ -z "$WORKLOAD" ]] && ! $REALISTIC && ! $REALISTIC_COMPARE && ! $STORE_BENCHMARK; then
+    CLASSIC_MODE=true
+    if [[ "$PAGES_OVERRIDE" -gt 0 && "$PAGES_OVERRIDE" -ne 50 ]]; then
+        echo "error: classic benchmarks use the fixed 50-page catalogue fixture; --pages supports only 50" >&2
+        exit 2
+    fi
+    if ! $LOCAL && [[ "$ITEMS_PER_PAGE_OVERRIDE" -ne 20 ]]; then
+        echo "error: --items-per-page overrides are supported only with --local; the real fixture expects 20 items/page" >&2
+        exit 2
+    fi
+    if [[ -n "$INHERITED_TARGET_URL" || -n "$INHERITED_TARGET_URLS" ]]; then
+        echo "error: TARGET_URL and TARGET_URLS environment overrides are unsupported for classic benchmarks" >&2
+        exit 2
+    fi
+    if [[ -n "$INHERITED_ITEMS_PER_PAGE" && "$INHERITED_ITEMS_PER_PAGE" != "20" ]]; then
+        echo "error: ITEMS_PER_PAGE environment overrides are unsupported; use --items-per-page with --local" >&2
+        exit 2
+    fi
+    if [[ -n "$INHERITED_TOTAL_PAGES" && "$INHERITED_TOTAL_PAGES" != "50" ]]; then
+        echo "error: TOTAL_PAGES environment overrides are unsupported for the fixed classic catalogue" >&2
+        exit 2
+    fi
+    if [[ -n "$INHERITED_STORE_MODE" && "$INHERITED_STORE_MODE" != "jsonl" ]]; then
+        echo "error: STORE_MODE must be unset or jsonl for classic benchmarks" >&2
+        exit 2
+    fi
+    for mode in "$INHERITED_SCALE_MODE" "$INHERITED_SOAK_MODE" "$INHERITED_REALISTIC_MODE"; do
+        if [[ "$mode" == "true" ]]; then
+            echo "error: SCALE_MODE, SOAK_MODE, and REALISTIC_MODE environment overrides are unsupported for classic benchmarks" >&2
+            exit 2
+        fi
+    done
+fi
+
 mkdir -p results
+if $CLASSIC_MODE; then
+    aggregate="results/latest.json"
+    if $LOCAL; then
+        aggregate="results/latest_local.json"
+    fi
+    rm -f "$aggregate"
+fi
 export KUMO_VERSION="$(python - <<'EOF'
 import re
 from pathlib import Path
@@ -79,6 +130,7 @@ if [[ "$PAGES_OVERRIDE" -gt 0 ]]; then
 fi
 ITEMS_PER_PAGE=$ITEMS_PER_PAGE_OVERRIDE
 export TOTAL_PAGES ITEMS_PER_PAGE WORKLOAD_CHAINS
+export ITEMS_PER_PAGE
 
 echo "==> Building images..."
 echo "    KUMO_VERSION=$KUMO_VERSION"
@@ -325,13 +377,110 @@ for svc in kumo scrapy colly; do
     echo "==> Running $svc ($RUNS runs)..."
     for i in $(seq 1 "$RUNS"); do
         echo "    run $i/$RUNS"
+        if $CLASSIC_MODE; then
+            rm -f "results/${svc}.jsonl" "results/${svc}_stats.json" \
+                "results/${svc}_run${i}_stats.json" "results/${svc}_run${i}.jsonl"
+        fi
         docker compose run --rm "$svc"
         cp "results/${svc}_stats.json" "results/${svc}_run${i}_stats.json"
+        if $CLASSIC_MODE; then
+            if [[ ! -s "results/${svc}.jsonl" || ! -s "results/${svc}_stats.json" ]]; then
+                echo "error: $svc run $i did not produce fresh non-empty JSONL and stats outputs" >&2
+                exit 1
+            fi
+            cp "results/${svc}.jsonl" "results/${svc}_run${i}.jsonl"
+        fi
     done
 done
 
 if $LOCAL; then
     docker compose stop mockserver
+fi
+
+if $CLASSIC_MODE; then
+    expected_pages=50
+    expected_items=$((expected_pages * ITEMS_PER_PAGE))
+    python - "$RUNS" "$expected_pages" "$expected_items" "$LOCAL" <<'PY'
+import json
+import math
+import pathlib
+import sys
+
+runs, expected_pages, expected_items = map(int, sys.argv[1:4])
+local = sys.argv[4] == "true"
+required = (
+    "framework", "elapsed_s", "items", "pages", "errors", "retries",
+    "retry_exhausted", "peak_rss_kb", "concurrency", "versions",
+)
+
+def fail(message):
+    raise SystemExit(f"error: {message}")
+
+def finite_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        fail(f"{label} must be a finite number")
+    return value
+
+for service in ("kumo", "scrapy", "colly"):
+    for run in range(1, runs + 1):
+        stats_path = pathlib.Path(f"results/{service}_run{run}_stats.json")
+        jsonl_path = pathlib.Path(f"results/{service}_run{run}.jsonl")
+        try:
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            fail(f"{service} run {run} stats are missing or invalid: {error}")
+        if not isinstance(stats, dict) or any(key not in stats for key in required):
+            fail(f"{service} run {run} stats do not match the required schema")
+        if stats["framework"] != service:
+            fail(f"{service} run {run} reports framework {stats['framework']!r}")
+        elapsed = finite_number(stats["elapsed_s"], f"{service} run {run} elapsed_s")
+        if elapsed <= 0:
+            fail(f"{service} run {run} elapsed_s must be positive")
+        for key, expected in (("pages", expected_pages), ("items", expected_items)):
+            value = stats[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value != expected:
+                fail(f"{service} run {run} {key}={value!r}, expected {expected}")
+        for key in ("errors", "retries", "retry_exhausted", "peak_rss_kb", "concurrency"):
+            value = stats[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                fail(f"{service} run {run} {key} must be a non-negative integer")
+        if stats["errors"] != 0 or stats["retries"] != 0 or stats["retry_exhausted"] != 0:
+            fail(f"{service} run {run} has non-zero error or retry counters")
+        if stats["concurrency"] == 0:
+            fail(f"{service} run {run} concurrency must be positive")
+        versions = stats["versions"]
+        if not isinstance(versions, dict) or not all(
+            isinstance(versions.get(key), str) and versions[key]
+            for key in ("language", "framework")
+        ):
+            fail(f"{service} run {run} versions do not match the required schema")
+
+        titles = []
+        try:
+            with jsonl_path.open(encoding="utf-8") as stream:
+                for line_number, line in enumerate(stream, 1):
+                    if not line.strip():
+                        fail(f"{service} run {run} JSONL line {line_number} is blank")
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        fail(f"{service} run {run} JSONL line {line_number} is invalid: {error}")
+                    if not isinstance(row, dict) or set(row) != {"title", "price"}:
+                        fail(f"{service} run {run} JSONL line {line_number} has an invalid row schema")
+                    if not all(isinstance(row[key], str) and row[key] for key in ("title", "price")):
+                        fail(f"{service} run {run} JSONL line {line_number} has empty or non-string fields")
+                    titles.append(row["title"])
+        except OSError as error:
+            fail(f"{service} run {run} JSONL is missing or unreadable: {error}")
+        if len(titles) != expected_items:
+            fail(f"{service} run {run} JSONL has {len(titles)} rows, expected {expected_items}")
+        if local:
+            expected_titles = {f"Book Title {item}" for item in range(1, expected_items + 1)}
+            if len(set(titles)) != expected_items or set(titles) != expected_titles:
+                fail(f"{service} run {run} local fixture contains duplicate titles")
+
+print(f"Validated {runs * 3} classic benchmark samples: {expected_pages} pages, {expected_items} items each")
+PY
 fi
 
 echo ""
