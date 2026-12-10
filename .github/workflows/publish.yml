@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       crate:
-        description: "Crate to publish"
+        description: "Crate to verify or publish"
         required: true
         default: "kumo"
         type: choice
@@ -16,171 +16,587 @@ on:
           - kumo
           - kumo-derive
       dry_run_only:
-        description: "Only run publish dry-run"
+        description: "Only run checks and publish dry-run (never uses a registry token)"
         required: true
         default: true
         type: boolean
 
+permissions: {}
+
+concurrency:
+  group: crates-io-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: write
-
 jobs:
-  publish:
-    name: Publish to crates.io
+  preflight:
+    name: Preflight and package verification
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      crate: ${{ steps.candidate.outputs.crate }}
+      version: ${{ steps.candidate.outputs.version }}
+      derive_version: ${{ steps.candidate.outputs.derive_version }}
+      lock_sha256: ${{ steps.candidate.outputs.lock_sha256 }}
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      should_publish: ${{ steps.candidate.outputs.should_publish }}
+      rustc_release: ${{ steps.toolchain.outputs.rustc_release }}
+      toolchain_identity: ${{ steps.toolchain.outputs.identity }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out the exact event commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install Rust toolchain
+      - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v5
+      - name: Record toolchain identity
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc_release="$(rustc -Vv | sed -n 's/^release: //p')"
+          identity="$(rustc --version) | $(rustc -Vv | sed -n 's/^host: //p') | $(rustc -Vv | sed -n 's/^commit-hash: //p') | $(cargo --version)"
+          test -n "$rustc_release"
+          echo "rustc_release=$rustc_release" >> "$GITHUB_OUTPUT"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Validate event, manifests, lockfile, and registry state
+        id: candidate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_CRATE: ${{ inputs.crate }}
+          DRY_RUN_ONLY: ${{ inputs.dry_run_only }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          def fail(message):
+              raise SystemExit(message)
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["EVENT_REF"]
+          ref_name = os.environ["EVENT_REF_NAME"]
+          sha = os.environ["EVENT_SHA"]
+          actual_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if actual_sha != sha:
+              fail(f"checked out {actual_sha}, expected event commit {sha}")
+          if ref.startswith("refs/tags/") and subprocess.run(
+              ["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=False
+          ).returncode != 0:
+              fail("release tags must point to a commit already reachable from main")
+
+          core = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]
+          derive = tomllib.loads(Path("kumo-derive/Cargo.toml").read_text(encoding="utf-8"))["package"]
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          core_version = core["version"]
+          derive_version = derive["version"]
+          lock_versions = {
+              item["name"]: item["version"]
+              for item in lock["package"]
+              if item["name"] in {"kumo", "kumo-derive"}
+          }
+          if lock_versions != {"kumo": core_version, "kumo-derive": derive_version}:
+              fail(f"manifest/lock mismatch: core={core_version}, derive={derive_version}, lock={lock_versions}")
+
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--all-features", "--locked", "--format-version", "1"], text=True
+          ))
+          packages = {item["name"]: item for item in metadata["packages"]}
+          if packages.get("kumo", {}).get("version") != core_version or packages.get("kumo-derive", {}).get("version") != derive_version:
+              fail("cargo metadata package versions disagree with the manifests")
+          derive_dep = next((dep for dep in packages["kumo"]["dependencies"] if dep["name"] == "kumo-derive"), None)
+          if derive_dep is None or derive_dep["source"] is not None:
+              fail("core must declare the workspace derive dependency")
+          root_node = next((node for node in metadata["resolve"]["nodes"] if node["id"] == packages["kumo"]["id"]), None)
+          if root_node is None or not any(edge["pkg"] == packages["kumo-derive"]["id"] for edge in root_node["deps"]):
+              fail("Cargo did not resolve the core dependency to this workspace derive package")
+
+          if event == "push":
+              if not ref.startswith("refs/tags/"):
+                  fail("push publication is allowed only from a release tag")
+              if ref_name.startswith("kumo-derive-v"):
+                  crate, version = "kumo-derive", ref_name.removeprefix("kumo-derive-v")
+              elif ref_name.startswith("kumo-v"):
+                  crate, version = "kumo", ref_name.removeprefix("kumo-v")
+              else:
+                  fail(f"unsupported release tag: {ref_name}")
+              expected_tag = ("kumo-derive-v" if crate == "kumo-derive" else "kumo-v") + (derive_version if crate == "kumo-derive" else core_version)
+              if ref_name != expected_tag or version != (derive_version if crate == "kumo-derive" else core_version):
+                  fail(f"tag {ref_name} must exactly match manifest tag {expected_tag}")
+              should_publish = "true"
+          elif event == "workflow_dispatch":
+              crate = os.environ.get("INPUT_CRATE", "")
+              if crate not in {"kumo", "kumo-derive"}:
+                  fail("workflow_dispatch crate must be kumo or kumo-derive")
+              version = core_version if crate == "kumo" else derive_version
+              dry_run = os.environ.get("DRY_RUN_ONLY", "")
+              if dry_run not in {"true", "false"}:
+                  fail("workflow_dispatch dry_run_only must be an explicit boolean")
+              if ref.startswith("refs/tags/"):
+                  expected_tag = ("kumo-v" if crate == "kumo" else "kumo-derive-v") + version
+                  if ref_name != expected_tag:
+                      fail(f"dispatch ref must be the exact candidate tag {expected_tag}")
+              elif ref == "refs/heads/main" and dry_run == "true":
+                  pass
+              else:
+                  fail("manual runs require main for secret-free dry-run or the exact candidate tag")
+              should_publish = "false" if dry_run == "true" else "true"
+          else:
+              fail(f"unsupported event: {event}")
+
+          if crate not in {"kumo", "kumo-derive"}:
+              fail(f"unsupported crate: {crate}")
+          version = core_version if crate == "kumo" else derive_version
+
+          def registry_version(name, candidate):
+              url = f"https://crates.io/api/v1/crates/{name}/{candidate}"
+              request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      status = response.status
+                      body = response.read()
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  fail(f"crates.io returned unexpected HTTP {error.code} for {name}@{candidate}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  fail(f"crates.io transport failure for {name}@{candidate}: {error}")
+              if status != 200:
+                  fail(f"crates.io returned unexpected HTTP {status} for {name}@{candidate}")
+              try:
+                  payload = json.loads(body)
+                  record = payload["version"]
+                  identity = (record["crate"], record["num"])
+                  yanked = record["yanked"]
+              except (ValueError, KeyError, TypeError) as error:
+                  fail(f"malformed crates.io response for {name}@{candidate}: {error}")
+              if identity != (name, candidate) or not isinstance(yanked, bool):
+                  fail(f"crates.io identity mismatch or malformed yanked field for {name}@{candidate}")
+              return {"yanked": yanked}
+
+          candidate_record = registry_version(crate, version)
+          if candidate_record is not None and should_publish == "true":
+              fail(f"{crate}@{version} already exists on crates.io; refusing publication")
+          if crate == "kumo":
+              derive_record = registry_version("kumo-derive", derive_version)
+              if derive_record is None:
+                  fail(f"required kumo-derive@{derive_version} is not available on crates.io")
+              if derive_record["yanked"]:
+                  fail(f"required kumo-derive@{derive_version} is yanked")
+
+          output = os.environ["GITHUB_OUTPUT"]
+          with open(output, "a", encoding="utf-8") as stream:
+              stream.write(f"crate={crate}\nversion={version}\nderive_version={derive_version}\n")
+              stream.write(f"lock_sha256={hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest()}\n")
+              stream.write(f"candidate_sha={sha}\nshould_publish={should_publish}\n")
+          PY
+
+      - name: Compile isolated path-based registry consumer
+        shell: bash
+        env:
+          SOURCE_PATH: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          consumer="$(mktemp -d)"
+          mkdir -p "$consumer/src"
+          cat > "$consumer/Cargo.toml" <<EOF
+          [package]
+          name = "kumo-path-consumer"
+          version = "0.0.0"
+          edition = "2024"
+
+          [workspace]
+
+          [dependencies]
+          async-trait = "0.1"
+          kumo = { path = "$SOURCE_PATH", features = ["derive"] }
+          serde = { version = "1", features = ["derive"] }
+          tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+          EOF
+          cat > "$consumer/src/main.rs" <<'RS'
+          use kumo::prelude::*;
+          use serde::Serialize;
+
+          #[derive(Debug, Serialize, Extract)]
+          struct Quote { text: String }
+
+          struct ConsumerSpider;
+
+          #[async_trait::async_trait]
+          impl Spider for ConsumerSpider {
+              type Item = Quote;
+              fn name(&self) -> &str { "path-consumer" }
+              fn start_urls(&self) -> Vec<String> { Vec::new() }
+              async fn parse(&self, _response: &Response) -> Result<Output<Self::Item>, KumoError> {
+                  Ok(Output::new())
+              }
+          }
+
+          #[tokio::main]
+          async fn main() { let _ = ConsumerSpider; }
+          RS
+          cargo check --manifest-path "$consumer/Cargo.toml"
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Verify package contents and publish dry-run
+        shell: bash
+        env:
+          CRATE: ${{ steps.candidate.outputs.crate }}
+        run: |
+          set -euo pipefail
+          cargo package --list -p "$CRATE" --locked
+          cargo package -p "$CRATE" --locked
+          cargo publish --dry-run -p "$CRATE" --locked
+
+  publish:
+    name: Publish after protected approval
+    needs: preflight
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    # Configure required reviewers, exact allowed release refs, and no bypass in repository settings.
+    # Keep CARGO_REGISTRY_TOKEN_RELEASE only in this protected environment.
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+    outputs:
+      crate: ${{ needs.preflight.outputs.crate }}
+      version: ${{ needs.preflight.outputs.version }}
+      derive_version: ${{ needs.preflight.outputs.derive_version }}
+      lock_sha256: ${{ needs.preflight.outputs.lock_sha256 }}
+      candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}
+      rustc_release: ${{ needs.preflight.outputs.rustc_release }}
+      toolchain_identity: ${{ needs.preflight.outputs.toolchain_identity }}
+      registry_verified: ${{ steps.registry.outputs.verified }}
+    steps:
+      - name: Check out the exact approved candidate commit
+        uses: actions/checkout@v6
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve crate version
-        id: release
+      - name: Install the preflight Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.preflight.outputs.rustc_release }}
+
+      - name: Revalidate exact candidate and toolchain identity
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          EXPECTED_TOOLCHAIN: ${{ needs.preflight.outputs.toolchain_identity }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          LOCK_SHA256: ${{ needs.preflight.outputs.lock_sha256 }}
+          DERIVE_VERSION: ${{ needs.preflight.outputs.derive_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          actual_toolchain="$(rustc --version) | $(rustc -Vv | sed -n 's/^host: //p') | $(rustc -Vv | sed -n 's/^commit-hash: //p') | $(cargo --version)"
+          test "$actual_toolchain" = "$EXPECTED_TOOLCHAIN"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import tomllib
+          from pathlib import Path
+          core = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          derive = tomllib.loads(Path("kumo-derive/Cargo.toml").read_text())["package"]["version"]
+          if os.environ["CRATE"] == "kumo" and core != os.environ["VERSION"]:
+              raise SystemExit("core manifest changed after preflight")
+          if os.environ["CRATE"] == "kumo-derive" and derive != os.environ["VERSION"]:
+              raise SystemExit("derive manifest changed after preflight")
+          if derive != os.environ["DERIVE_VERSION"]:
+              raise SystemExit("derive manifest changed after preflight")
+          if hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest() != os.environ["LOCK_SHA256"]:
+              raise SystemExit("Cargo.lock changed after preflight")
+          crate = os.environ["CRATE"]
+          tag_prefix = "kumo-v" if crate == "kumo" else "kumo-derive-v"
+          expected_ref = "refs/tags/" + tag_prefix + os.environ["VERSION"]
+          if os.environ["EVENT_NAME"] not in {"push", "workflow_dispatch"} or os.environ["EVENT_REF"] != expected_ref:
+              raise SystemExit("publication ref no longer matches the exact candidate tag")
+          if subprocess.run(
+              ["git", "merge-base", "--is-ancestor", os.environ["EXPECTED_SHA"], "origin/main"], check=False
+          ).returncode != 0:
+              raise SystemExit("publication commit is no longer reachable from main")
+          PY
 
-          if [[ "${GITHUB_REF_NAME}" == kumo-derive-v* ]]; then
-            crate="kumo-derive"
-            version="${GITHUB_REF_NAME#kumo-derive-v}"
-          elif [[ "${GITHUB_REF_NAME}" == kumo-v* ]]; then
-            crate="kumo"
-            version="${GITHUB_REF_NAME#kumo-v}"
-          else
-            crate="${{ inputs.crate }}"
-            version="$(cargo metadata --no-deps --format-version 1 \
-              | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')"
-          fi
-
-          if [[ -z "${version}" || "${version}" == "null" ]]; then
-            echo "Could not resolve version for crate: ${crate}" >&2
-            exit 1
-          fi
-
-          echo "crate=${crate}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-
-      - name: Check crates.io version
-        id: crates_io
+      - name: Recheck registry candidate and derive prerequisite
         shell: bash
+        env:
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DERIVE_VERSION: ${{ needs.preflight.outputs.derive_version }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          def get(name, version):
+              request = urllib.request.Request(
+                  f"https://crates.io/api/v1/crates/{name}/{version}",
+                  headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      status, body = response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  if error.code == 404: return None
+                  raise SystemExit(f"crates.io returned unexpected HTTP {error.code} for {name}@{version}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  raise SystemExit(f"crates.io transport failure for {name}@{version}: {error}")
+              if status != 200: raise SystemExit(f"unexpected HTTP {status} for {name}@{version}")
+              try:
+                  record = json.loads(body)["version"]
+                  identity = (record["crate"], record["num"])
+                  yanked = record["yanked"]
+              except (ValueError, KeyError, TypeError) as error:
+                  raise SystemExit(f"malformed crates.io response for {name}@{version}: {error}")
+              if identity != (name, version) or not isinstance(yanked, bool):
+                  raise SystemExit(f"crates.io identity mismatch for {name}@{version}")
+              return yanked
+          crate, version = os.environ["CRATE"], os.environ["VERSION"]
+          if get(crate, version) is not None:
+              raise SystemExit(f"{crate}@{version} already exists; refusing race or retry")
+          if crate == "kumo":
+              yanked = get("kumo-derive", os.environ["DERIVE_VERSION"])
+              if yanked is None: raise SystemExit("required derive is no longer available")
+              if yanked: raise SystemExit("required derive is yanked")
+          PY
 
-          crate="${{ steps.release.outputs.crate }}"
-          version="${{ steps.release.outputs.version }}"
-          url="https://crates.io/api/v1/crates/${crate}/${version}"
-
-          if curl --fail --silent --show-error \
-            --user-agent "wihlarkop/kumo publish workflow" \
-            "$url" > /dev/null; then
-            echo "${crate}@${version} already exists on crates.io; publish will be skipped."
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "${crate}@${version} is not on crates.io yet."
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Run tests before publishing
-        if: ${{ steps.crates_io.outputs.published != 'true' }}
-        run: cargo test --workspace
-
-      - name: Dry-run kumo-derive publish
-        if: ${{ steps.release.outputs.crate == 'kumo-derive' && steps.crates_io.outputs.published != 'true' }}
-        run: cargo publish -p kumo-derive --dry-run
-
-      - name: Dry-run kumo publish
-        if: ${{ steps.release.outputs.crate == 'kumo' && steps.crates_io.outputs.published != 'true' }}
-        run: cargo publish -p kumo --dry-run
-
-      - name: Publish kumo-derive to crates.io
-        if: ${{ steps.release.outputs.crate == 'kumo-derive' && steps.crates_io.outputs.published != 'true' && inputs.dry_run_only != true }}
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Reverify package and dry-run after approval
         shell: bash
-        run: |
-          set +e
-          output="$(cargo publish -p kumo-derive 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$output"
-
-          if [[ "$status" -eq 0 ]]; then
-            exit 0
-          fi
-
-          if printf '%s\n' "$output" | grep -q "already exists"; then
-            echo "kumo-derive@${{ steps.release.outputs.version }} already exists on crates.io; treating publish as success."
-            exit 0
-          fi
-
-          exit "$status"
-
-      - name: Publish kumo to crates.io
-        if: ${{ steps.release.outputs.crate == 'kumo' && steps.crates_io.outputs.published != 'true' && inputs.dry_run_only != true }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        shell: bash
+          CRATE: ${{ needs.preflight.outputs.crate }}
         run: |
-          set +e
-          output="$(cargo publish -p kumo 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$output"
+          set -euo pipefail
+          cargo package --list -p "$CRATE" --locked
+          cargo package -p "$CRATE" --locked
+          cargo publish --dry-run -p "$CRATE" --locked
 
-          if [[ "$status" -eq 0 ]]; then
-            exit 0
-          fi
+      - name: Publish candidate to crates.io
+        shell: bash
+        env:
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN_RELEASE }}
+        run: cargo publish -p "$CRATE" --locked
 
-          if printf '%s\n' "$output" | grep -q "already exists"; then
-            echo "kumo@${{ steps.release.outputs.version }} already exists on crates.io; treating publish as success."
-            exit 0
-          fi
+      - name: Verify exact published registry identity
+        id: registry
+        shell: bash
+        env:
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+          name, version = os.environ["CRATE"], os.environ["VERSION"]
+          url = f"https://crates.io/api/v1/crates/{name}/{version}"
+          request = urllib.request.Request(url, headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+          for attempt in range(30):
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      status, body = response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      if attempt < 29:
+                          time.sleep(10)
+                          continue
+                      raise SystemExit(f"published {name}@{version} did not become available")
+                  raise SystemExit(f"crates.io returned unexpected HTTP {error.code}")
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  raise SystemExit(f"crates.io transport failure: {error}")
+              if status != 200: raise SystemExit(f"unexpected crates.io HTTP {status}")
+              try:
+                  record = json.loads(body)["version"]
+                  identity = (record["crate"], record["num"])
+                  yanked = record["yanked"]
+              except (ValueError, KeyError, TypeError) as error:
+                  raise SystemExit(f"malformed crates.io response: {error}")
+              if identity != (name, version) or not isinstance(yanked, bool):
+                  raise SystemExit("registry crate/version identity mismatch")
+              if yanked: raise SystemExit("published candidate is unexpectedly yanked")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("verified=true\n")
+              break
+          PY
 
-          exit "$status"
+  github-release:
+    name: Registry consumer check and GitHub Release
+    needs: [preflight, publish]
+    if: needs.preflight.outputs.should_publish == 'true' && needs.publish.outputs.registry_verified == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the exact published candidate commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the preflight Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.preflight.outputs.rustc_release }}
+
+      - name: Revalidate candidate and toolchain identity
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.candidate_sha }}
+          EXPECTED_TOOLCHAIN: ${{ needs.preflight.outputs.toolchain_identity }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          LOCK_SHA256: ${{ needs.preflight.outputs.lock_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          actual_toolchain="$(rustc --version) | $(rustc -Vv | sed -n 's/^host: //p') | $(rustc -Vv | sed -n 's/^commit-hash: //p') | $(cargo --version)"
+          test "$actual_toolchain" = "$EXPECTED_TOOLCHAIN"
+          cargo metadata --all-features --locked --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+          package = "kumo" if os.environ["CRATE"] == "kumo" else "kumo-derive"
+          path = Path("Cargo.toml") if package == "kumo" else Path("kumo-derive/Cargo.toml")
+          version = tomllib.loads(path.read_text())["package"]["version"]
+          if version != os.environ["VERSION"]:
+              raise SystemExit("manifest version changed after preflight")
+          if hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest() != os.environ["LOCK_SHA256"]:
+              raise SystemExit("Cargo.lock changed after preflight")
+          if subprocess.run(
+              ["git", "merge-base", "--is-ancestor", os.environ["EXPECTED_SHA"], "origin/main"], check=False
+          ).returncode != 0:
+              raise SystemExit("published commit is no longer reachable from main")
+          PY
+
+      - name: Compile an isolated exact-version registry consumer
+        if: needs.preflight.outputs.crate == 'kumo'
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          consumer="$(mktemp -d)"
+          mkdir -p "$consumer/src"
+          cat > "$consumer/Cargo.toml" <<EOF
+          [package]
+          name = "kumo-release-consumer"
+          version = "0.0.0"
+          edition = "2024"
+
+          [workspace]
+
+          [dependencies]
+          async-trait = "0.1"
+          kumo = { version = "=$VERSION", features = ["derive"] }
+          serde = { version = "1", features = ["derive"] }
+          tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+          EOF
+          cat > "$consumer/src/main.rs" <<'RS'
+          use kumo::prelude::*;
+          use serde::Serialize;
+
+          #[derive(Debug, Serialize, Extract)]
+          struct Quote { text: String }
+
+          struct ConsumerSpider;
+
+          #[async_trait::async_trait]
+          impl Spider for ConsumerSpider {
+              type Item = Quote;
+              fn name(&self) -> &str { "release-consumer" }
+              fn start_urls(&self) -> Vec<String> { Vec::new() }
+              async fn parse(&self, _response: &Response) -> Result<Output<Self::Item>, KumoError> {
+                  Ok(Output::new())
+              }
+          }
+
+          #[tokio::main]
+          async fn main() { let _ = ConsumerSpider; }
+          RS
+          cargo check --manifest-path "$consumer/Cargo.toml"
+
+      - name: Recheck published registry identity before release creation
+        shell: bash
+        env:
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          name, version = os.environ["CRATE"], os.environ["VERSION"]
+          request = urllib.request.Request(
+              f"https://crates.io/api/v1/crates/{name}/{version}",
+              headers={"User-Agent": "wihlarkop/kumo publish workflow"})
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  if response.status != 200: raise SystemExit(f"unexpected HTTP {response.status}")
+                  record = json.loads(response.read())["version"]
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"crates.io returned HTTP {error.code}")
+          except (urllib.error.URLError, TimeoutError, OSError) as error:
+              raise SystemExit(f"crates.io transport failure: {error}")
+          except (ValueError, KeyError, TypeError) as error:
+              raise SystemExit(f"malformed crates.io response: {error}")
+          if (record.get("crate"), record.get("num")) != (name, version) or record.get("yanked") is not False:
+              raise SystemExit("registry identity is not the expected available, non-yanked release")
+          PY
 
       - name: Create GitHub Release
-        if: ${{ github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          CRATE: ${{ needs.preflight.outputs.crate }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          EVENT_REF: ${{ github.ref }}
         shell: bash
         run: |
           set -euo pipefail
-
-          tag="${GITHUB_REF_NAME}"
-          crate="${{ steps.release.outputs.crate }}"
-          version="${{ steps.release.outputs.version }}"
-          title="${crate} v${version}"
-
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "GitHub Release ${tag} already exists; skipping creation."
-            exit 0
-          fi
-
+          case "$CRATE" in
+            kumo) tag="kumo-v$VERSION" ;;
+            kumo-derive) tag="kumo-derive-v$VERSION" ;;
+            *) echo "unsupported crate: $CRATE" >&2; exit 1 ;;
+          esac
+          test "$EVENT_REF" = "refs/tags/$tag"
           args=(
             "$tag"
             --repo "$GITHUB_REPOSITORY"
-            --title "$title"
+            --title "$CRATE v$VERSION"
             --generate-notes
             --verify-tag
           )
-
-          if [[ "$crate" == "kumo" ]]; then
+          if [[ "$CRATE" == "kumo" ]]; then
             args+=(--latest)
           else
             args+=(--latest=false)
           fi
-
           gh release create "${args[@]}"
