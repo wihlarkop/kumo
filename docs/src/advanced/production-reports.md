@@ -318,4 +318,4 @@ request, retry, item, robots, skip, and error counters as live OTLP metrics
 while the crawl runs. It also records successful request fetch latency and total
 request duration as histograms. Buffered store summary metrics are exported at
 crawl completion after final flush. See
-[OpenTelemetry](otel.md#production-metrics) for metric names and attributes.
+[OpenTelemetry](otel.md#production-metrics-unreleased-on-main) for metric names and attributes.

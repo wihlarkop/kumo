@@ -3,7 +3,7 @@ site_description: An async web crawling framework for Rust — Scrapy for Rust.
 site_url: https://kumo.wihlarkop.com/
 repo_url: https://github.com/wihlarkop/kumo
 repo_name: wihlarkop/kumo
-edit_uri: edit/main/docs/
+edit_uri: edit/main/docs/src/
 
 docs_dir: src
 site_dir: site
