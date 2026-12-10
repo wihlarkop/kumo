@@ -29,6 +29,13 @@ pub use stats::{CrawlReport, CrawlStats, CrawlTimingStats, RetryReport, StopReas
 pub use stats_checkpoint::StatsCheckpointConfig;
 pub mod store;
 
+// Internal re-exports used by `kumo-derive` macro expansions; not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use async_trait::async_trait;
+    pub use serde_json;
+}
+
 /// Convenience re-exports for writing spiders with minimal `use` statements.
 ///
 /// ```rust,ignore
