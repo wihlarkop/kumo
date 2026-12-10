@@ -140,21 +140,19 @@ fn deny_domains_removes_matching_domain() {
 }
 
 #[test]
-fn allow_domains_and_allow_regex_are_or_ed() {
+fn allow_domains_and_allow_regex_are_and_ed() {
     let res = make_response(
         "https://example.com/",
-        r#"<a href="https://example.com/page">page</a>
-           <a href="https://cdn.other.com/img.png">img</a>
-           <a href="https://third.com/x">x</a>"#,
+        r#"<a href="https://example.com/product/1">both</a>
+           <a href="https://example.com/about">domain-only</a>
+           <a href="https://other.com/product/2">regex-only</a>
+           <a href="https://third.com/x">neither</a>"#,
     );
     let links = LinkExtractor::new()
         .allow_domains(&["example.com"])
-        .allow(r"cdn\.other\.com")
+        .allow(r"/product/\d+")
         .extract(&res);
-    assert_eq!(
-        links,
-        vec!["https://example.com/page", "https://cdn.other.com/img.png"]
-    );
+    assert_eq!(links, vec!["https://example.com/product/1"]);
 }
 
 #[test]
