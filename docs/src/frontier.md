@@ -46,21 +46,120 @@ CrawlEngine::builder()
     .await?;
 ```
 
-If the frontier directory exists when the process starts, crawling resumes from
-where it left off. Delete the directory to start fresh.
+Published `kumo 0.5.0` stores pending requests and deduplication state in
+`queue.json` and `seen.json`. Earlier unreleased `main` also stored in-flight
+leases in `leases.json` and dead letters in `dead_letters.json`. The Format v2
+layout and migration API below apply to unreleased `main`.
 
-`FileFrontier` writes queued and seen state through temporary files, syncs those
-temporary files, and then replaces `queue.json` and `seen.json` on flush. On
-Unix platforms it also best-effort syncs the frontier directory after each
-replace. Stale `*.tmp` files from an interrupted flush are ignored on resume.
+### Format v2 on unreleased main
 
-`FileFrontier` on `main` (unreleased; published `kumo 0.5.0` persists `queue.json` and `seen.json` only) also persists leased in-flight requests. If a process restarts
-with entries in `leases.json`, Kumo conservatively moves those requests back to
-the pending queue when the frontier opens. This gives at-least-once recovery:
-a recovered request may run again, but it is not silently lost.
+`FileFrontier::open` takes a cooperative exclusive OS lock on `frontier.lock` for
+the lifetime of the instance. Drop the frontier before reopening the same
+directory. Keep the lock file and directory in place while an instance is
+running. Older Kumo versions ignore the lock and must stay off the v2 directory.
+A fresh open creates the lock file. The first flush or lease transition creates
+the first committed snapshot.
 
-Use `FileFrontier::state().await` after opening a frontier when you want to
-verify what was recovered before resuming:
+| File | Contents |
+|------|----------|
+| `frontier.lock` | Cooperative ownership lock |
+| `manifest.json` | Format version, active generation, previous committed generation, snapshot filename, exact byte length, and CRC32 |
+| `snapshot-{generation:020}.json` | Pending requests, in-flight leases, dead letters, lease sequence, and exact deduplication keys |
+
+On flush, Kumo writes and syncs a staging file, publishes an immutable snapshot
+under a new generation number, then writes and syncs a staged manifest. The
+manifest replacement makes the commit visible. On open, Kumo checks the
+manifest, the canonical snapshot name, the exact byte length, and the IEEE CRC32
+before loading requests. CRC32 detects accidental corruption. It offers no
+tamper protection. Opening requeues any committed in-flight leases before
+returning, so those requests may run again. Work that was queued only in memory
+can be lost when the process stops unexpectedly.
+
+Kumo retains the current and immediately preceding committed generation for
+diagnostics. The manifest alone selects the active snapshot. If the committed
+state is incomplete, mixed, or corrupt, open fails and leaves generation
+selection to the operator. Cleanup touches only files with exact Kumo-owned
+names. Unrelated files and old generic `.tmp` files are left alone. Budget
+space for two retained snapshots plus a full new snapshot and manifest staging
+files during a flush. Interrupted commits and failed cleanup can leave extra
+files on disk.
+
+### Failures and durability
+
+| Failure point | Effect |
+|---------------|--------|
+| Before manifest replacement | The previous generation stays authoritative. The operation restores any queue, deduplication, lease, or counter changes it made and records the error. Earlier buffered pushes stay in memory. |
+| After manifest replacement, during directory sync | The new generation is visible and in-memory state follows it. The operation records the sync error, skips cleanup, and withholds any newly created lease. |
+
+`check_health()` reports a recorded error without clearing it. An explicit
+`flush()` that successfully commits the current state returns and clears the prior
+recorded error. Stop and inspect persistence errors before resuming work,
+especially when the manifest replacement already took effect.
+
+On supported local filesystems the manifest switch separates process-crash
+recovery from incomplete writes. On Unix, directory sync before and after the
+switch provides the usual power-loss barriers on filesystems and hardware that
+honor them. The frontier directory and its ancestors must also have durable
+directory entries. Windows syncs file contents but has no directory-entry sync
+in this implementation. Keeping two snapshots does not guarantee power-loss
+recovery on Windows.
+
+### Offline migration and recovery on unreleased main
+
+1. Stop all old Kumo processes that use the legacy directory. Make an independent
+   offline copy of the required files in an operator-owned backup directory.
+2. Use distinct, non-overlapping paths for the source, backup, and destination.
+   Use direct paths without symlinks, junctions, or filesystem aliases. Keep all
+   three paths and the new reservation offline and in place during migration.
+   The destination must be absent and its parent must exist. Use 1 to 64 ASCII
+   letters, digits, hyphens, or underscores for the destination name and avoid
+   Windows device names.
+3. Call `FileFrontier::migrate_legacy(source, destination, verified_backup)`
+   from a program built against unreleased `main`. Kumo checks that both inputs
+   have the same supported legacy layout and byte-for-byte identical files.
+   On Unix it compares device and inode from the opened file handles and
+   rejects any file shared across the inputs, including hardlinks. On Windows
+   use direct canonical local drive paths and verify that the backup is an
+   independent copy. Kumo checks layout and bytes on Windows. Physical
+   independence, including the absence of hardlinks, is the operator's check.
+4. After validating the verified source bytes, Kumo exclusively creates and syncs `.kumo-migration-<destination-name>` in
+   the destination's canonical parent. It syncs that parent on Unix before
+   creating the destination directory. It preserves both inputs and commits a
+   new snapshot with legacy in-flight requests moved to the front of the queue.
+
+Reads of legacy and v2 records reject unknown and duplicate structural fields
+in requests and headers. Omitted or null optional values and application
+metadata retain their existing meaning.
+
+The manifest replacement makes the migration visible. A successful return
+also requires the applicable directory syncs. While the sibling reservation
+exists, `FileFrontier::open` rejects a missing destination, a malformed or
+unreadable reservation, and a destination without a matching in-directory
+marker and a valid committed snapshot. The marker alone does not establish
+migration success. On Windows the file contents are synced. Directory entries
+still have no power-loss barrier. The reservation assumes cooperative,
+offline access to the paths during migration.
+
+Kumo retains the sibling marker after success. There is no automatic marker
+removal or finalization step. After confirmed success, the operator may leave
+the marker in place or remove it with the destination offline. A successfully
+migrated directory can move as a complete unit to an unreserved path while
+offline. The old marker continues to reserve the old path until the operator
+removes it. Leave interrupted destinations and markers together at their
+original paths. Kumo leaves failed artifacts in place. Keep both legacy inputs
+and choose a different unused path for any retry. If migration was interrupted
+after the manifest became visible, opening the state does not establish that
+the migration call completed or that its final sync succeeded.
+
+Matching a backup establishes byte equality. It cannot establish historical
+consistency or power-loss durability, or repair an already torn legacy write.
+Older versions cannot read v2. To roll back before any v2 progress, stop the v2
+process and run the old version against the original legacy directory or a
+verified restored copy. Later v2 progress does not carry back to the legacy
+files.
+
+Use `FileFrontier::state().await` after opening a frontier to inspect recovered
+queue and deduplication counts:
 
 ```rust
 let frontier = FileFrontier::open("frontier")?;
@@ -71,19 +170,10 @@ println!(
 );
 ```
 
-The persisted files contain:
-
-| File | Contents | Survives Resume |
-|------|----------|-----------------|
-| `queue.json` | Pending `CrawlRequest`s with method, headers, body, priority, metadata, depth, retry count, and scheduled retry time | Yes |
-| `leases.json` | In-flight leased requests with lease ID, expiry, delivery count, and full request metadata | Requeued on open |
-| `dead_letters.json` | Requests explicitly moved to the dead-letter set with reason and delivery metadata | Yes |
-| `seen.json` | Exact deduplication fingerprints used to rebuild the Bloom filter | Yes |
-
 Automatic flushing happens every 100 pushes by default. Use
 `.flush_every(n)` to tune that interval. Use `.flush_every(0)` to disable
-automatic flushing and rely only on explicit `frontier.flush().await?` calls or
-the engine's final shutdown flush.
+push-triggered flushes. Explicit flushes, shutdown flushes, and lease-transition
+commits still persist state.
 
 ## RedisFrontier
 
@@ -194,11 +284,10 @@ an ephemeral `FrontierLease` and treats ack, release, and dead-letter calls as
 no-ops. That means existing custom frontiers keep compiling and keep their
 current pop-only behavior until they explicitly override the lease methods.
 
-`FileFrontier` overrides the lease methods and persists in-flight requests to
-`leases.json`. `ack_lease(id)` removes the lease, `release_lease(id)` moves it
-back to the pending queue, and `dead_letter(id, reason)` stores it in
-`dead_letters.json`.
-
+On unreleased main, `FileFrontier` commits in-flight requests in its Format v2
+snapshot. `ack_lease(id)` removes the lease, `release_lease(id)` returns the
+request to the pending queue, and `dead_letter(id, reason)` stores it with the
+dead-letter records.
 `RedisFrontier` overrides the same lease methods with Redis-backed
 in-progress, delayed, and dead-letter state for distributed crawls.
 
