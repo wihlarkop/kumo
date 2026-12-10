@@ -110,13 +110,48 @@ Use `allowed_domains()` to prevent accidental off-site crawls. Use
 `max_errors()`, or `max_duration()` on the engine when a crawl job needs a hard
 budget.
 
+## Managed HTTP Redirects
+
+The engine-built standard HTTP fetcher and its per-request proxy clients
+check the actual URL after request middleware and before each send in
+`run` and `run_all`. Each application hop uses the spider's hostname
+concurrency and delay policy. A chain follows at most ten redirects. The
+terminal response URL drives relative links, while request events and
+retries use the original queued URL. One proxy assignment is used for the
+chain. Caller-supplied credentials stripped during an origin change stay
+stripped, and the selected client's cookie jar applies to each destination.
+
+Robots checks use scheme, host, and effective port. The separate retrieval
+client follows up to five same-origin robots redirects. Valid rules and
+crawl delay apply. Missing (404/410) robots files allow access. Other
+retrieval failures temporarily deny access, including invalid bodies,
+cross-origin redirects, network failures, and 5xx. Successful rules and
+missing responses use the configured TTL; temporary denials recheck within
+the lesser of that TTL and 60 seconds. The managed robots body cap is
+512 KiB. A 429 honors a valid Retry-After and can defer the original
+request. `.respect_robots_txt(false)` opts out of robots retrieval and rules.
+
+A configured `.request_timeout(...)` covers managed robots checks, hop
+admission, application sends, and body reads together. A known frontier
+expiry takes precedence when its five-second settlement margin is reached.
+An absent expiry supplies no lease deadline. Per-read idle and decoded
+response-body limits continue to apply. These checks operate on HTTP(S)
+URLs and hostnames. Configure network egress controls separately if needed.
+
+Supplying `.http_client_builder(...)`, a custom/prebuilt fetcher, stealth,
+browser, or browser fallback uses the opaque path. Those backends retain
+their own redirect behavior and the engine's original initial robots
+preflight. See [HTTP Cache](http-cache.md) for the managed cache boundary.
+
 ## Choose Concurrency Conservatively
 
 Global concurrency is only useful when the scheduler can run enough eligible
 requests. For one public domain, the real limit is usually
 `PolitenessPolicy::per_domain_concurrency()` plus the per-domain delay and any
-robots crawl delay. `timings.fetch` measures only the configured fetcher after a
-request becomes eligible; it does not include scheduler or politeness waiting.
+robots crawl delay. For managed HTTP, `timings.fetch` includes robots and
+per-hop admission waits inside the fetch operation. `Response::elapsed()`
+measures application network time for the chain. Opaque fetch timing starts
+after the engine's initial preflight.
 Use throughput, configured delays, and scheduler logs alongside reports before
 raising concurrency.
 

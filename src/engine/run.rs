@@ -5,13 +5,14 @@ use tracing::{error, info};
 
 use crate::{
     error::{ErrorPolicy, KumoError},
+    fetch::redirect::Recovery,
     frontier::{Frontier, memory::MemoryFrontier},
     logging::{event, target},
     middleware::Middleware,
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
     scheduler::{
-        AdmissionTicket, AdmittedRequest, CrawlScheduler, ScheduledRequest, SchedulerPoll,
+        AdmittedRequest, CrawlScheduler, InitialAdmission, ScheduledRequest, SchedulerPoll,
     },
     spider::Spider,
     stats::CrawlStats,
@@ -23,10 +24,11 @@ use super::{
     budget::CrawlBudgets,
     builder::CrawlEngine,
     erased::{ErasedSpider, SpiderErased},
-    setup::{
-        FetcherArgs, build_http_client, build_raw_fetcher, build_robots_cache, wrap_with_cache,
+    setup::{EngineFetch, EngineFetcher, FetcherArgs, build_fetcher},
+    task::{
+        RequestTaskFailure, RequestTaskOutput, TaskContext, is_cancelled, process_request_once,
+        skip_reason,
     },
-    task::{RequestTaskOutput, TaskContext, is_cancelled, process_request_once, skip_reason},
 };
 
 async fn update_live_stats(
@@ -142,6 +144,8 @@ enum LeaseState {
     ConfirmedUnsettled,
     /// A settlement operation (`ack`, `release`, or `dead_letter`) succeeded.
     ConfirmedSettled,
+    /// Actual backend expiry passed and recovery belongs to the frontier.
+    Expired,
     /// A settlement operation was attempted and failed, leaving durable lease
     /// state unknown (e.g., partial flush or dropped network reply). Must not
     /// be blindly re-released during teardown.
@@ -150,7 +154,7 @@ enum LeaseState {
 
 struct TrackedRequest {
     scheduled: ScheduledRequest,
-    admission: Option<AdmissionTicket>,
+    admission: InitialAdmission,
     lease_state: LeaseState,
 }
 
@@ -163,7 +167,7 @@ impl TrackedRequest {
     ) -> Self {
         Self {
             scheduled,
-            admission: Some(admission),
+            admission,
             lease_state: LeaseState::ConfirmedUnsettled,
         }
     }
@@ -173,9 +177,23 @@ impl TrackedRequest {
     }
 
     fn finish_admission(&mut self) {
-        if let Some(admission) = self.admission.take() {
-            admission.finish();
-        }
+        std::mem::take(&mut self.admission).finish();
+    }
+
+    async fn defer(
+        &mut self,
+        scheduler: &CrawlScheduler,
+        recovery: Recovery,
+    ) -> Result<(), KumoError> {
+        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        scheduler.defer(&self.scheduled, recovery.delay(), recovery.reason());
+        self.lease_state = LeaseState::UnknownOutcome;
+        self.lease_state = if scheduler.return_deferred(&self.scheduled).await? {
+            LeaseState::ConfirmedSettled
+        } else {
+            LeaseState::Expired
+        };
+        Ok(())
     }
 
     async fn ack(&mut self, scheduler: &CrawlScheduler) -> Result<(), KumoError> {
@@ -212,7 +230,7 @@ impl TrackedRequest {
 }
 
 struct CrawlLoopState {
-    join_set: JoinSet<Result<RequestTaskOutput, KumoError>>,
+    join_set: JoinSet<Result<RequestTaskOutput, RequestTaskFailure>>,
     task_context: HashMap<tokio::task::Id, TrackedRequest>,
     current_request: Option<TrackedRequest>,
 }
@@ -385,7 +403,7 @@ struct CrawlLoopContext<'a> {
     retry_policy: &'a crate::retry::RetryPolicy,
     robots_cache: &'a Option<Arc<crate::robots::RobotsCache>>,
     client: &'a reqwest::Client,
-    fetcher: &'a Arc<dyn crate::fetch::Fetcher>,
+    fetcher: &'a EngineFetcher,
 }
 
 impl CrawlEngine {
@@ -450,7 +468,6 @@ impl CrawlEngine {
         }
         let concurrency = self.concurrency;
         let retry_policy = self.retry_policy;
-        let robots_cache = build_robots_cache(self.respect_robots, self.robots_ttl);
         let client_policy = crate::fetch::client_policy::HttpClientPolicy::new(
             concurrency,
             self.request_timeout,
@@ -458,10 +475,17 @@ impl CrawlEngine {
         )
         .with_response_read_timeout(self.response_read_timeout)
         .with_max_response_bytes(self.max_response_bytes);
-        let client = build_http_client(&client_policy, self.http_client_builder)?;
-        let fetcher = build_raw_fetcher(FetcherArgs {
+        let EngineFetch {
+            fetcher,
+            client,
+            robots_cache,
+        } = build_fetcher(FetcherArgs {
             fetcher_override: self.fetcher_override,
-            client: client.clone(),
+            customize: self.http_client_builder,
+            respect_robots: self.respect_robots,
+            robots_ttl: self.robots_ttl,
+            cache_dir: self.cache_dir,
+            cache_ttl: self.cache_ttl,
             client_policy,
             concurrency,
             #[cfg(feature = "stealth")]
@@ -472,7 +496,6 @@ impl CrawlEngine {
             browser_fallback: self.browser_fallback,
         })
         .await?;
-        let fetcher = wrap_with_cache(fetcher, self.cache_dir, self.cache_ttl)?;
 
         let mut stats = CrawlStats::default();
 
@@ -720,7 +743,7 @@ async fn teardown_crawl_loop_on_error(
         tracked.finish_admission();
         match tracked.lease_state {
             LeaseState::ConfirmedUnsettled => to_release.push(tracked),
-            LeaseState::ConfirmedSettled => {}
+            LeaseState::ConfirmedSettled | LeaseState::Expired => {}
             LeaseState::UnknownOutcome => {
                 tracing::warn!(
                     target: target::CRAWL,
@@ -836,7 +859,7 @@ async fn run_crawl_loop_body(
         if !shutting_down {
             // Fill up to the concurrency limit.
             while state.join_set.len() < concurrency {
-                match scheduler.poll_ready().await? {
+                match scheduler.poll_ready(fetcher.is_managed()).await? {
                     SchedulerPoll::Ready(admitted) => {
                         debug_assert!(state.current_request.is_none());
                         let tracked = TrackedRequest::new(*admitted);
@@ -890,6 +913,10 @@ async fn run_crawl_loop_body(
                                 .await;
                         }
 
+                        let mut tracked = state
+                            .current_request
+                            .take()
+                            .expect("pre-dispatch request tracked before spawn");
                         let ctx = TaskContext {
                             spider: spider.clone(),
                             spider_index: None,
@@ -897,17 +924,15 @@ async fn run_crawl_loop_body(
                             middleware: middleware.clone(),
                             pipelines: pipelines.clone(),
                             fetcher: fetcher.clone(),
+                            managed_admission: tracked.admission.take_managed(),
+                            lease_expiry: tracked.scheduled.expires_at(),
                             observer: observer.clone(),
                             stream_cancelled: stream_cancelled.clone(),
                         };
 
-                        let tracked = state
-                            .current_request
-                            .take()
-                            .expect("pre-dispatch request tracked before spawn");
                         let task_id = state
                             .join_set
-                            .spawn(async move { process_request_once(&queued, &ctx).await })
+                            .spawn(async move { process_request_once(&queued, ctx).await })
                             .id();
                         state.task_context.insert(task_id, tracked);
                     }
@@ -1090,7 +1115,27 @@ async fn run_crawl_loop_body(
                         }
                         state.current_request = None;
                     }
-                    Some(Ok((task_id, Err(e)))) => {
+                    Some(Ok((task_id, Err(RequestTaskFailure::Skipped(reason))))) => {
+                        let mut tracked = state.task_context.remove(&task_id)
+                            .expect("joined request tracked before polling");
+                        tracked.finish_admission();
+                        if reason == crate::events::RequestSkipReason::RobotsTxt {
+                            stats.record_robots_blocked(tracked.queued().request.stats_domain());
+                        }
+                        state.current_request = Some(tracked);
+                        update_live_stats(live_stats_enabled, live_stats, stats, start).await;
+                        state.current_request.as_mut().expect("joined request tracked").ack(scheduler).await?;
+                        state.current_request = None;
+                    }
+                    Some(Ok((task_id, Err(RequestTaskFailure::Deferred(recovery))))) => {
+                        let mut tracked = state.task_context.remove(&task_id)
+                            .expect("joined request tracked before polling");
+                        tracked.finish_admission();
+                        state.current_request = Some(tracked);
+                        state.current_request.as_mut().expect("joined request tracked").defer(scheduler, recovery).await?;
+                        state.current_request = None;
+                    }
+                    Some(Ok((task_id, Err(RequestTaskFailure::Error(e))))) => {
                         let mut tracked = state
                             .task_context
                             .remove(&task_id)
@@ -1216,7 +1261,7 @@ async fn run_crawl_loop_body(
                                 return Err(e);
                             }
                             ErrorPolicy::Retry(max)
-                                if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge
+                                if retry_policy.allows_spider_retry(&e)
                                     && queued.retry_count < max =>
                             {
                                 observer
@@ -1277,7 +1322,7 @@ async fn run_crawl_loop_body(
                                 }
                             }
                             ErrorPolicy::Retry(_)
-                                if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge =>
+                                if retry_policy.allows_spider_retry(&e) =>
                             {
                                 if !retry_exhausted_recorded {
                                     stats.record_retry_exhausted(domain);

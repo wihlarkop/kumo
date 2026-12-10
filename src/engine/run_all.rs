@@ -20,10 +20,8 @@ use super::{
     budget::CrawlBudgets,
     builder::CrawlEngine,
     erased::ErasedSpider,
-    setup::{
-        FetcherArgs, build_http_client, build_raw_fetcher, build_robots_cache, wrap_with_cache,
-    },
-    task::{RequestTaskOutput, TaskContext, process_request_once, skip_reason},
+    setup::{EngineFetch, FetcherArgs, build_fetcher},
+    task::{RequestTaskFailure, RequestTaskOutput, TaskContext, process_request_once, skip_reason},
 };
 
 impl CrawlEngine {
@@ -87,10 +85,17 @@ impl CrawlEngine {
         )
         .with_response_read_timeout(self.response_read_timeout)
         .with_max_response_bytes(self.max_response_bytes);
-        let client = build_http_client(&client_policy, self.http_client_builder)?;
-        let fetcher = build_raw_fetcher(FetcherArgs {
+        let EngineFetch {
+            fetcher,
+            client,
+            robots_cache,
+        } = build_fetcher(FetcherArgs {
             fetcher_override: self.fetcher_override,
-            client: client.clone(),
+            customize: self.http_client_builder,
+            respect_robots: self.respect_robots,
+            robots_ttl: self.robots_ttl,
+            cache_dir: self.cache_dir,
+            cache_ttl: self.cache_ttl,
             client_policy,
             concurrency,
             #[cfg(feature = "stealth")]
@@ -101,8 +106,6 @@ impl CrawlEngine {
             browser_fallback: self.browser_fallback,
         })
         .await?;
-        let fetcher = wrap_with_cache(fetcher, self.cache_dir, self.cache_ttl)?;
-        let robots_cache = build_robots_cache(self.respect_robots, self.robots_ttl);
 
         for (spider, _) in &spider_entries {
             spider.open().await?;
@@ -192,7 +195,7 @@ impl CrawlEngine {
             }
         }
 
-        let mut join_set: JoinSet<Result<RequestTaskOutput, KumoError>> = JoinSet::new();
+        let mut join_set: JoinSet<Result<RequestTaskOutput, RequestTaskFailure>> = JoinSet::new();
         let mut task_context = HashMap::new();
 
         let shutdown = async {
@@ -230,8 +233,8 @@ impl CrawlEngine {
                             continue;
                         }
                         let (spider, scheduler) = &spider_entries[idx];
-                        match scheduler.poll_ready().await? {
-                            SchedulerPoll::Ready(admitted) => {
+                        match scheduler.poll_ready(fetcher.is_managed()).await? {
+                            SchedulerPoll::Ready(mut admitted) => {
                                 let queued = admitted.scheduled.queued().clone();
                                 if let Some(ref cache) = robots_cache
                                     && !cache.is_request_allowed(&client, queued.request()).await
@@ -284,11 +287,13 @@ impl CrawlEngine {
                                     middleware: middleware.clone(),
                                     pipelines: pipelines.clone(),
                                     fetcher: fetcher.clone(),
+                                    managed_admission: admitted.admission.take_managed(),
+                                    lease_expiry: admitted.scheduled.expires_at(),
                                     observer: observer.clone(),
                                     stream_cancelled: None,
                                 };
                                 let task_id = join_set
-                                    .spawn(async move { process_request_once(&queued, &ctx).await })
+                                    .spawn(async move { process_request_once(&queued, ctx).await })
                                     .id();
                                 task_context.insert(task_id, (idx, *admitted));
                                 fill_cursor = idx + 1;
@@ -336,7 +341,18 @@ impl CrawlEngine {
                     }
                     break;
                 }
-                tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))).await;
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        for stats in &mut stats_vec {
+                            if stats.stop_reason.is_none() {
+                                stats.interrupted = true;
+                                stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+                            }
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(next_wake.unwrap_or(std::time::Duration::from_millis(10))) => {}
+                }
                 continue;
             }
 
@@ -468,7 +484,24 @@ impl CrawlEngine {
                             }
                             scheduler.ack(&scheduled).await?;
                         }
-                        Some(Ok((task_id, Err(e)))) => {
+                        Some(Ok((task_id, Err(RequestTaskFailure::Skipped(reason))))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id).expect("joined request tracked before polling");
+                            admission.finish();
+                            if reason == crate::events::RequestSkipReason::RobotsTxt {
+                                stats_vec[spider_idx].record_robots_blocked(scheduled.queued().request.stats_domain());
+                            }
+                            spider_entries[spider_idx].1.ack(&scheduled).await?;
+                        }
+                        Some(Ok((task_id, Err(RequestTaskFailure::Deferred(recovery))))) => {
+                            let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
+                                .remove(&task_id).expect("joined request tracked before polling");
+                            admission.finish();
+                            let scheduler = &spider_entries[spider_idx].1;
+                            scheduler.defer(&scheduled, recovery.delay(), recovery.reason());
+                            scheduler.return_deferred(&scheduled).await?;
+                        }
+                        Some(Ok((task_id, Err(RequestTaskFailure::Error(e))))) => {
                             let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
                                 .remove(&task_id)
                                 .expect("joined request tracked before polling");
@@ -597,7 +630,7 @@ impl CrawlEngine {
                                     return Err(e);
                                 }
                                 ErrorPolicy::Retry(max)
-                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge
+                                    if retry_policy.allows_spider_retry(&e)
                                         && queued.retry_count < max =>
                                 {
                                     observer
@@ -651,7 +684,7 @@ impl CrawlEngine {
                                     }
                                 }
                                 ErrorPolicy::Retry(_)
-                                    if e.kind() != crate::error::KumoErrorKind::ResponseTooLarge =>
+                                    if retry_policy.allows_spider_retry(&e) =>
                                 {
                                     if !retry_exhausted_recorded {
                                         stats_vec[spider_idx].record_retry_exhausted(domain);

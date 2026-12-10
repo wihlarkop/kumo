@@ -75,16 +75,16 @@ impl StatusRetry {
         self
     }
 
-    fn error_for_response(&self, response: &Response) -> KumoError {
-        self.record_retry_after(response);
+    fn error_for_response(&self, response: &Response, url: &str) -> KumoError {
+        self.record_retry_after(response, url);
         KumoError::HttpStatus {
             status: response.status(),
-            url: response.url().to_string(),
+            url: url.to_string(),
         }
     }
 
-    fn record_retry_after(&self, response: &Response) {
-        let key = (response.url().to_string(), response.status());
+    fn record_retry_after(&self, response: &Response, url: &str) {
+        let key = (url.to_string(), response.status());
         let delay = response
             .headers()
             .get(RETRY_AFTER)
@@ -102,7 +102,7 @@ impl StatusRetry {
     }
 }
 
-fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
+pub(crate) fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
     let value = value.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
@@ -141,22 +141,18 @@ impl Middleware for StatusRetry {
     }
 
     async fn after_response(&self, response: &mut Response) -> Result<(), KumoError> {
-        // Pattern rules are checked first; the first match takes precedence.
-        for (pattern, codes) in &self.patterns {
-            if pattern.is_match(response.url()) {
-                return if codes.contains(&response.status()) {
-                    Err(self.error_for_response(response))
-                } else {
-                    Ok(()) // Pattern matched but status not in this rule's retry set.
-                };
-            }
-        }
+        self.check_response(response, response.url())
+    }
 
-        // No pattern matched - fall back to global codes.
-        if self.codes.contains(&response.status()) {
-            return Err(self.error_for_response(response));
-        }
-        Ok(())
+    async fn after_response_with_request(
+        &self,
+        request: &FetchRequest,
+        response: &mut Response,
+    ) -> Result<(), KumoError> {
+        self.check_response(
+            response,
+            request.managed_identity().unwrap_or_else(|| response.url()),
+        )
     }
 
     fn retry_delay(&self, _url: &str, error: &KumoError) -> Option<Duration> {
@@ -168,5 +164,26 @@ impl Middleware for StatusRetry {
             .lock()
             .expect("status retry delay mutex poisoned")
             .remove(&(url.clone(), *status))
+    }
+}
+
+impl StatusRetry {
+    fn check_response(&self, response: &Response, url: &str) -> Result<(), KumoError> {
+        // Pattern rules are checked first; the first match takes precedence.
+        for (pattern, codes) in &self.patterns {
+            if pattern.is_match(url) {
+                return if codes.contains(&response.status()) {
+                    Err(self.error_for_response(response, url))
+                } else {
+                    Ok(()) // Pattern matched but status not in this rule's retry set.
+                };
+            }
+        }
+
+        // No pattern matched - fall back to global codes.
+        if self.codes.contains(&response.status()) {
+            return Err(self.error_for_response(response, url));
+        }
+        Ok(())
     }
 }

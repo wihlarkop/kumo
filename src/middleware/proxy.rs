@@ -104,6 +104,38 @@ struct ProxyAssignment {
     url: String,
     proxy: String,
     trial_generation: Option<u64>,
+    match_by_url: bool,
+}
+
+pub(super) struct ProxyAssignmentGuard {
+    health: Arc<Mutex<ProxyHealth>>,
+    id: u64,
+}
+
+impl ProxyAssignmentGuard {
+    pub(super) fn is_for(&self, proxy: Option<&str>) -> bool {
+        let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        health
+            .assignments
+            .get(&self.id)
+            .is_some_and(|assignment| proxy == Some(assignment.proxy.as_str()))
+    }
+
+    pub(super) fn disable_url_matching(&self) {
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(assignment) = health.assignments.get_mut(&self.id) {
+            assignment.match_by_url = false;
+        }
+    }
+}
+
+impl Drop for ProxyAssignmentGuard {
+    fn drop(&mut self) {
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(assignment) = remove_assignment(&mut health, self.id) {
+            release_trial(&mut health, assignment);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -252,6 +284,7 @@ impl ProxyRotator {
             url: String::new(),
             proxy: proxy.clone(),
             trial_generation,
+            match_by_url: true,
         })
     }
 
@@ -262,9 +295,12 @@ impl ProxyRotator {
     }
 
     fn take_assignment(&self, request: &FetchRequest) -> Option<ProxyAssignment> {
-        let assignment_id = request.proxy_assignment_id()?;
+        let assignment = request.proxy_assignment()?;
+        if !Arc::ptr_eq(&assignment.health, &self.health) {
+            return None;
+        }
         let mut health = self.health.lock().expect("proxy health lock poisoned");
-        remove_assignment(&mut health, assignment_id)
+        remove_assignment(&mut health, assignment.id)
     }
 
     fn take_assignment_by_url(&self, url: &str) -> Option<ProxyAssignment> {
@@ -273,7 +309,7 @@ impl ProxyRotator {
             health
                 .assignments
                 .get(assignment_id)
-                .is_none_or(|assignment| assignment.url == url)
+                .is_none_or(|assignment| assignment.match_by_url && assignment.url == url)
         }) {
             let Some(assignment_id) = health.assignment_order.remove(position) else {
                 continue;
@@ -317,29 +353,25 @@ impl ProxyRotator {
     }
 
     fn release_neutral_assignment(&self, assignment: ProxyAssignment) {
-        let Some(trial_generation) = assignment.trial_generation else {
-            return;
-        };
         let mut health = self.health.lock().expect("proxy health lock poisoned");
-        if let Some(state) = health.stats.get_mut(&assignment.proxy)
-            && state.active_trial == Some(trial_generation)
-        {
-            state.active_trial = None;
-        }
+        release_trial(&mut health, assignment);
     }
 }
 
 #[async_trait]
 impl Middleware for ProxyRotator {
     async fn before_request(&self, request: &mut FetchRequest) -> Result<(), KumoError> {
-        let _ = self.take_assignment(request);
-        request.set_proxy_assignment_id(None);
+        request.set_proxy_assignment(None);
         if let Some(mut assignment) = self.pick() {
             let assignment_id = self.next_assignment_id.fetch_add(1, Ordering::Relaxed);
             request.proxy = Some(assignment.proxy.clone());
             assignment.url = request.url().to_string();
+            assignment.match_by_url = request.managed_identity().is_none();
             self.remember_assignment(assignment_id, assignment);
-            request.set_proxy_assignment_id(Some(assignment_id));
+            request.set_proxy_assignment(Some(ProxyAssignmentGuard {
+                health: self.health.clone(),
+                id: assignment_id,
+            }));
         } else if !self.proxies.is_empty() {
             request.proxy = None;
         }
@@ -366,7 +398,10 @@ impl Middleware for ProxyRotator {
 
     async fn on_fetch_error(&self, request: &FetchRequest, error: &KumoError) {
         if let Some(assignment) = self.take_assignment(request) {
-            if matches!(error, KumoError::ResponseTooLarge { .. }) {
+            if matches!(
+                error,
+                KumoError::ResponseTooLarge { .. } | KumoError::ManagedHttp(_)
+            ) {
                 self.release_neutral_assignment(assignment);
             } else {
                 self.record_failure(assignment);
@@ -375,12 +410,24 @@ impl Middleware for ProxyRotator {
     }
 
     async fn on_error(&self, url: &str, error: &KumoError) {
-        if matches!(error, KumoError::ResponseTooLarge { .. }) {
+        if matches!(
+            error,
+            KumoError::ResponseTooLarge { .. } | KumoError::ManagedHttp(_)
+        ) {
             return;
         }
         if let Some(assignment) = self.take_assignment_by_url(url) {
             self.record_failure(assignment);
         }
+    }
+}
+
+fn release_trial(health: &mut ProxyHealth, assignment: ProxyAssignment) {
+    if let Some(generation) = assignment.trial_generation
+        && let Some(state) = health.stats.get_mut(&assignment.proxy)
+        && state.active_trial == Some(generation)
+    {
+        state.active_trial = None;
     }
 }
 

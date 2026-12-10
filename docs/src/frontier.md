@@ -344,6 +344,21 @@ lifecycle is terminal, releases aborting hook/error paths for recovery, and
 dead-letters leased task panics and retry-exhausted requests to avoid losing
 terminal failures that should be audited or replayed deliberately.
 
+Managed HTTP stops network work five seconds ahead of a known lease expiry
+to leave time for local settlement. This margin provides no storage-latency
+or exclusive-ownership guarantee. When recovery is needed before expiry, the
+coordinator releases the original lease once. An already expired lease is
+left to backend reclaim. Pop-only frontiers return the original request to
+their queue. A failed or unconfirmed durable settlement is never replayed by
+admission cleanup.
+
+Robots 429 and short lease-headroom deferrals use a bounded, process-local
+due-time map. A retry after a deferral restarts the original request and may
+repeat earlier hops. Due times disappear on restart and are independent
+across workers. Crawler-side delays therefore do not coordinate a shared
+Redis frontier across processes. These changes preserve the existing
+store/frontier commit boundary and delivery limitations.
+
 ## Tuning the Bloom Filter
 
 `MemoryFrontier` uses a Bloom filter for deduplication. The default is sized for

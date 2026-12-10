@@ -51,6 +51,19 @@ impl HttpClientPolicy {
         self
     }
 
+    pub(crate) fn request_timeout(&self) -> Option<Duration> {
+        self.request_timeout
+    }
+
+    pub(crate) fn managed_builder(&self) -> reqwest::ClientBuilder {
+        // The engine owns the cumulative deadline. Reqwest still owns read-idle limits.
+        let mut policy = self.clone();
+        policy.request_timeout = None;
+        policy
+            .reqwest_builder()
+            .redirect(super::redirect::capture_redirect())
+    }
+
     pub(crate) fn max_response_bytes(&self) -> Option<usize> {
         self.max_response_bytes
     }

@@ -15,8 +15,23 @@ pub enum KumoErrorKind {
     Hook,
 }
 
+/// A failure produced by the engine's managed HTTP operation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ManagedHttpError {
+    #[error("managed HTTP request deadline exceeded")]
+    DeadlineExceeded,
+    #[error("managed HTTP redirect limit exceeded")]
+    RedirectLimit,
+    #[error("unsupported managed HTTP redirect target")]
+    UnsupportedRedirectTarget,
+}
+
 #[derive(Debug, Error)]
 pub enum KumoError {
+    #[error(transparent)]
+    ManagedHttp(#[from] ManagedHttpError),
+
     #[error("fetch error: {0}")]
     Fetch(#[from] reqwest::Error),
 
@@ -88,7 +103,7 @@ impl KumoError {
 
     pub fn kind(&self) -> KumoErrorKind {
         match self {
-            Self::Fetch(_) => KumoErrorKind::Fetch,
+            Self::Fetch(_) | Self::ManagedHttp(_) => KumoErrorKind::Fetch,
             Self::Parse { .. } => KumoErrorKind::Parse,
             Self::Store { .. } => KumoErrorKind::Store,
             Self::InvalidUrl(_) => KumoErrorKind::InvalidUrl,

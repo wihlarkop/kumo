@@ -7,15 +7,18 @@ use crate::{
     engine::erased::ErasedSpider,
     error::KumoError,
     events::{CrawlEvent, ItemDropReason, RequestSkipReason},
-    fetch::Fetcher,
+    fetch::redirect::{ManagedFailure, Recovery},
     hooks::CrawlObserver,
     logging::{event, target},
     middleware::{FetchRequest, Middleware},
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
+    scheduler::ManagedAdmission,
     stats::CrawlTimingStats,
     store::ItemStore,
 };
+
+use super::setup::EngineFetcher;
 
 pub(super) struct TaskContext {
     pub(super) spider: Arc<dyn ErasedSpider>,
@@ -23,7 +26,9 @@ pub(super) struct TaskContext {
     pub(super) store: Arc<dyn ItemStore>,
     pub(super) middleware: Arc<Vec<Arc<dyn Middleware>>>,
     pub(super) pipelines: Arc<Vec<Arc<dyn Pipeline>>>,
-    pub(super) fetcher: Arc<dyn Fetcher>,
+    pub(super) fetcher: EngineFetcher,
+    pub(super) managed_admission: Option<ManagedAdmission>,
+    pub(super) lease_expiry: Option<std::time::SystemTime>,
     pub(super) observer: CrawlObserver,
     pub(super) stream_cancelled: Option<Arc<AtomicBool>>,
 }
@@ -36,10 +41,22 @@ pub(super) struct RequestTaskOutput {
     pub(super) follows: Vec<(CrawlRequest, usize)>,
 }
 
-async fn process_request(
+pub(super) enum RequestTaskFailure {
+    Error(KumoError),
+    Skipped(RequestSkipReason),
+    Deferred(Recovery),
+}
+
+impl From<KumoError> for RequestTaskFailure {
+    fn from(error: KumoError) -> Self {
+        Self::Error(error)
+    }
+}
+
+pub(super) async fn process_request_once(
     queued: &FrontierRequest,
-    ctx: &TaskContext,
-) -> Result<RequestTaskOutput, KumoError> {
+    mut ctx: TaskContext,
+) -> Result<RequestTaskOutput, RequestTaskFailure> {
     let url = queued.request.url();
     let depth = queued.depth;
     let domain = queued.request.stats_domain();
@@ -59,20 +76,75 @@ async fn process_request(
         .await?;
 
     let mut request = FetchRequest::from_crawl_request(&queued.request, depth);
+    let managed = ctx.fetcher.is_managed();
+    if managed {
+        request.set_managed_identity(url);
+    }
     let phase_start = std::time::Instant::now();
     for mw in ctx.middleware.iter() {
         mw.before_request(&mut request).await?;
+        if managed {
+            request.set_managed_identity(url);
+        }
     }
     timings.middleware_request += phase_start.elapsed();
 
     let phase_start = std::time::Instant::now();
-    let mut response = match ctx.fetcher.fetch(&request).await {
+    let result = match &ctx.fetcher {
+        EngineFetcher::Managed(fetcher) => {
+            request.validate_proxy_assignment();
+            let allowed_domains = ctx.spider.allowed_domains();
+            let admission = ctx
+                .managed_admission
+                .take()
+                .expect("managed task has its initial admission");
+            fetcher
+                .fetch(&request, admission, ctx.lease_expiry, |target| {
+                    host_is_allowed(Some(target), &allowed_domains)
+                })
+                .await
+        }
+        EngineFetcher::Opaque(fetcher) => {
+            fetcher.fetch(&request).await.map_err(ManagedFailure::Error)
+        }
+    };
+    request.restore_managed_identity();
+    let mut response = match result {
         Ok(response) => response,
-        Err(error) => {
+        Err(ManagedFailure::Error(error)) => {
             for mw in ctx.middleware.iter() {
                 mw.on_fetch_error(&request, &error).await;
             }
-            return Err(error);
+            return Err(error.into());
+        }
+        Err(ManagedFailure::Deferred(delay)) => return Err(RequestTaskFailure::Deferred(delay)),
+        Err(denied @ (ManagedFailure::DomainDenied | ManagedFailure::RobotsDenied)) => {
+            let reason = match denied {
+                ManagedFailure::DomainDenied => RequestSkipReason::DomainDenied,
+                _ => RequestSkipReason::RobotsTxt,
+            };
+            ctx.observer
+                .notify_with(|| CrawlEvent::RequestSkipped {
+                    spider: ctx.spider.name().to_string(),
+                    spider_index: ctx.spider_index,
+                    url: url.to_string(),
+                    domain: domain.to_string(),
+                    depth,
+                    reason,
+                })
+                .await?;
+            #[cfg(feature = "otel")]
+            if reason == RequestSkipReason::RobotsTxt {
+                crate::otel::record_robots_blocked(ctx.spider.name(), ctx.spider_index, domain);
+            } else {
+                crate::otel::record_request_skipped(
+                    ctx.spider.name(),
+                    ctx.spider_index,
+                    domain,
+                    reason,
+                );
+            }
+            return Err(RequestTaskFailure::Skipped(reason));
         }
     };
     timings.fetch += phase_start.elapsed();
@@ -237,13 +309,6 @@ async fn process_request(
     })
 }
 
-pub(super) async fn process_request_once(
-    queued: &FrontierRequest,
-    ctx: &TaskContext,
-) -> Result<RequestTaskOutput, KumoError> {
-    process_request(queued, ctx).await
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NormalizedHostRef<'a> {
     Domain(&'a str),
@@ -371,22 +436,21 @@ pub(super) fn skip_reason(
     if spider.max_depth().is_some_and(|max| depth > max) {
         return Some(RequestSkipReason::DepthLimit);
     }
-    let allowed = spider.allowed_domains();
+    (!host_is_allowed(request.parsed_url(), &spider.allowed_domains()))
+        .then_some(RequestSkipReason::DomainDenied)
+}
+
+fn host_is_allowed(url: Option<&url::Url>, allowed: &[&str]) -> bool {
     if allowed.is_empty() {
-        return None;
+        return true;
     }
-    let Some(candidate) = request.parsed_url().and_then(normalize_candidate_host) else {
-        return Some(RequestSkipReason::DomainDenied);
+    let Some(candidate) = url.and_then(normalize_candidate_host) else {
+        return false;
     };
-    let is_allowed = allowed
+    allowed
         .iter()
         .filter_map(|entry| parse_allowed_host(entry))
-        .any(|allowed_host| host_matches_allowed(candidate, allowed_host.as_ref()));
-    if is_allowed {
-        None
-    } else {
-        Some(RequestSkipReason::DomainDenied)
-    }
+        .any(|allowed_host| host_matches_allowed(candidate, allowed_host.as_ref()))
 }
 
 pub(super) fn is_cancelled(cancelled: &Option<Arc<AtomicBool>>) -> bool {

@@ -447,10 +447,10 @@ impl CrawlEngine {
         self
     }
 
-    /// Cache HTTP responses to disk in `dir`.
+    /// Cache eligible opaque fetcher responses to disk in `dir`.
     ///
-    /// On subsequent runs, cached responses are served directly - no network requests.
-    /// Ideal during development to speed up spider iteration.
+    /// Cached responses can be reused during development. Managed standard HTTP
+    /// bypasses this cache.
     /// Use `.cache_ttl()` to set an expiry duration.
     pub fn http_cache(mut self, dir: impl Into<std::path::PathBuf>) -> Result<Self, KumoError> {
         let dir = dir.into();
@@ -470,6 +470,9 @@ impl CrawlEngine {
     ///
     /// Use this to set custom timeouts, DNS resolvers, TLS configuration, or
     /// any other reqwest option not exposed by the engine builder.
+    ///
+    /// Supplying this callback opts the engine into the opaque reqwest path.
+    /// The client owns redirect handling and its timeout behavior.
     ///
     /// This callback configures the default reqwest client only. Lazily
     /// created per-proxy clients inherit Kumo's concurrency, request timeout,
@@ -526,9 +529,11 @@ impl CrawlEngine {
         self
     }
 
-    /// Set a per-request total timeout (connect, headers, and full body).
-    /// Requests exceeding this duration return `KumoError::Fetch`.
-    /// Default: `None` (no total request timeout).
+    /// Set the total request timeout. Managed standard HTTP uses one budget
+    /// across robots and admission waits, application sends, and body reads.
+    /// Expiry returns `KumoError::ManagedHttp(ManagedHttpError::DeadlineExceeded)`.
+    /// The opaque reqwest path keeps reqwest's own timeout and error.
+    /// Default: `None` (no configured total request timeout).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -547,9 +552,9 @@ impl CrawlEngine {
     /// timeout or introducing a new error variant, imposing a zero idle-read
     /// budget where any read not immediately ready times out as `KumoError::Fetch`.
     ///
-    /// Because `RobotsCache` shares the primary `reqwest::Client`, this read
-    /// timeout also applies to `robots.txt` fetches (which remain fail-open on
-    /// error/timeout; `robots.txt` body sizes are not capped here).
+    /// This read timeout also applies to robots.txt retrieval. On the managed
+    /// path a retrieval timeout temporarily denies application sends. The
+    /// opaque path retains the original fail-open robots preflight.
     ///
     /// Default: `None` (no idle read timeout).
     pub fn response_read_timeout(mut self, timeout: Duration) -> Self {

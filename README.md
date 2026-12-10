@@ -12,7 +12,7 @@
 
 **Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
 
-**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply existing scheduling/preflight robots and politeness policies (redirect-hop and backend parity tracked in [#132](https://github.com/wihlarkop/kumo/issues/132)), extract structured, semi-structured, or unstructured data, and persist results to files, databases, or object storage.
+**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply scheduling and robots policies, including per-hop checks for engine-managed standard HTTP, extract structured, semi-structured, or unstructured data, and persist results to files, databases, or object storage.
 
 ## Capabilities
 
@@ -21,7 +21,7 @@
 - **Politeness & robots.txt** — per-domain concurrency and delay (`PolitenessPolicy`), plus cached `robots.txt` enforcement with `Crawl-delay` support (enabled by default)
 - **Middleware & retries** — `DefaultHeaders`, `UserAgentRotator`, `ProxyRotator`, token-bucket `RateLimiter`, EWMA `AutoThrottle`, and `StatusRetry` with `Retry-After` and exponential backoff
 - **Request & link control** — `CrawlRequest` priority, method/body, headers, metadata, and `dont_filter`; `LinkExtractor` with allow/deny regexes, domain scoping, and `restrict_css`; `SitemapSpider` for `sitemap.xml` and sitemap indexes
-- **Deduplication & caching** — Bloom filter URL deduplication and disk-backed `.http_cache(dir)` with optional TTL
+- **Deduplication & caching** — Bloom filter URL deduplication and disk-backed `.http_cache(dir)` with optional TTL for eligible opaque fetchers. Managed standard HTTP bypasses the disk cache
 
 ### Extraction (Structured, Semi-Structured & Unstructured)
 - **Structured** — `#[derive(Extract)]` macro (`derive` feature), JSONPath (`jsonpath` feature), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama` features)
