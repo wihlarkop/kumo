@@ -106,31 +106,57 @@ recovery on Windows.
 
 ### Offline migration and recovery on unreleased main
 
-1. Stop all old Kumo processes that use the legacy directory. Make a separate
+1. Stop all old Kumo processes that use the legacy directory. Make an independent
    offline copy of the required files in an operator-owned backup directory.
 2. Use distinct, non-overlapping paths for the source, backup, and destination.
-   Use direct paths without symlinks, junctions, or filesystem aliases. On Windows,
-   use local drive paths. The destination must be absent and its parent must
-   exist. Keep all three paths offline for the duration of migration.
+   Use direct paths without symlinks, junctions, or filesystem aliases. Keep all
+   three paths and the new reservation offline and in place during migration.
+   The destination must be absent and its parent must exist. Use 1 to 64 ASCII
+   letters, digits, hyphens, or underscores for the destination name and avoid
+   Windows device names.
 3. Call `FileFrontier::migrate_legacy(source, destination, verified_backup)`
-   from a program built against unreleased `main`. Migration checks that the
-   source and backup both contain the complete two-file or four-file layout
-   with byte-for-byte identical legacy files. It parses those verified bytes
-   and commits them to the new destination, with legacy in-flight requests
-   moved to the front of the queue. Source and backup are read-only.
-4. Open the destination only after migration returns success. If migration
-   errors or is interrupted, leave the attempted destination offline for
-   inspection. Keep the original and backup, and choose a new unused destination
-   for any retry. An interruption immediately after directory creation can
-   leave an empty directory before the migration marker is written. A directory
-   that opens successfully is insufficient evidence that migration completed.
+   from a program built against unreleased `main`. Kumo checks that both inputs
+   have the same supported legacy layout and byte-for-byte identical files.
+   On Unix it compares device and inode from the opened file handles and
+   rejects any file shared across the inputs, including hardlinks. On Windows
+   use direct canonical local drive paths and verify that the backup is an
+   independent copy. Kumo checks layout and bytes on Windows. Physical
+   independence, including the absence of hardlinks, is the operator's check.
+4. After validating the verified source bytes, Kumo exclusively creates and syncs `.kumo-migration-<destination-name>` in
+   the destination's canonical parent. It syncs that parent on Unix before
+   creating the destination directory. It preserves both inputs and commits a
+   new snapshot with legacy in-flight requests moved to the front of the queue.
 
-Matching the backup only verifies the copied bytes. It cannot establish
-historical consistency or power-loss durability, or repair an already torn
-legacy write. Older versions cannot read v2. To roll back before any v2
-progress, stop the v2 process and run the old version against the original
-legacy directory or a verified restored copy. Later v2 progress does not
-carry back to the legacy files.
+Reads of legacy and v2 records reject unknown and duplicate structural fields
+in requests and headers. Omitted or null optional values and application
+metadata retain their existing meaning.
+
+The manifest replacement makes the migration visible. A successful return
+also requires the applicable directory syncs. While the sibling reservation
+exists, `FileFrontier::open` rejects a missing destination, a malformed or
+unreadable reservation, and a destination without a matching in-directory
+marker and a valid committed snapshot. The marker alone does not establish
+migration success. On Windows the file contents are synced. Directory entries
+still have no power-loss barrier. The reservation assumes cooperative,
+offline access to the paths during migration.
+
+Kumo retains the sibling marker after success. There is no automatic marker
+removal or finalization step. After confirmed success, the operator may leave
+the marker in place or remove it with the destination offline. A successfully
+migrated directory can move as a complete unit to an unreserved path while
+offline. The old marker continues to reserve the old path until the operator
+removes it. Leave interrupted destinations and markers together at their
+original paths. Kumo leaves failed artifacts in place. Keep both legacy inputs
+and choose a different unused path for any retry. If migration was interrupted
+after the manifest became visible, opening the state does not establish that
+the migration call completed or that its final sync succeeded.
+
+Matching a backup establishes byte equality. It cannot establish historical
+consistency or power-loss durability, or repair an already torn legacy write.
+Older versions cannot read v2. To roll back before any v2 progress, stop the v2
+process and run the old version against the original legacy directory or a
+verified restored copy. Later v2 progress does not carry back to the legacy
+files.
 
 Use `FileFrontier::state().await` after opening a frontier to inspect recovered
 queue and deduplication counts:

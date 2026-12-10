@@ -1,14 +1,18 @@
 use std::{
     collections::{HashSet, VecDeque},
-    fs,
-    io::Write,
+    fmt, fs,
+    io::{Read, Write},
+    marker::PhantomData,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bloomfilter::Bloom;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -25,6 +29,9 @@ const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 const FORMAT_VERSION: u32 = 2;
 const LOCK_FILE_NAME: &str = "frontier.lock";
 const MANIFEST_FILE_NAME: &str = "manifest.json";
+const MIGRATION_RESERVATION_PREFIX: &str = ".kumo-migration-";
+const MIGRATION_MARKER_VERSION: &str = "kumo-file-frontier-migration-v1";
+const MAX_MIGRATION_NAME_LEN: usize = 64;
 const SNAPSHOT_PREFIX: &str = "snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".json";
 const SNAPSHOT_GEN_DIGITS: usize = 20;
@@ -247,6 +254,87 @@ struct StoredFrontierLease {
     delivery_count: u32,
 }
 
+// Read the original JSON with a FileFrontier-local structural schema before
+// the shared types can ignore unknown keys. Map-only visitors also reject
+// positional arrays, and the derived field decoder rejects duplicate keys.
+struct ObjectShape<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectShape<T> {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self, M::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))?;
+        Ok(self)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectShape<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self(PhantomData))
+    }
+}
+
+// These read-only projections check field names and nesting. The shared
+// decoder still validates values and supplies the stored request data.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrontierRequestShape {
+    request: ObjectShape<CrawlRequestShape>,
+    depth: IgnoredAny,
+    retry_count: IgnoredAny,
+    scheduled_at_ms: Option<IgnoredAny>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrawlRequestShape {
+    url: IgnoredAny,
+    method: IgnoredAny,
+    headers: Vec<ObjectShape<HeaderShape>>,
+    body: Option<IgnoredAny>,
+    priority: IgnoredAny,
+    meta: IgnoredAny,
+    dont_filter: IgnoredAny,
+    dedup_key: Option<IgnoredAny>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderShape {
+    name: IgnoredAny,
+    value: IgnoredAny,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct LeaseOrDeadLetterShape {
+    request: ObjectShape<FrontierRequestShape>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotRequestsShape {
+    queue: Vec<ObjectShape<FrontierRequestShape>>,
+    leases: Vec<ObjectShape<LeaseOrDeadLetterShape>>,
+    dead_letters: Vec<ObjectShape<LeaseOrDeadLetterShape>>,
+}
+
+fn decode_with_request_shape<T: DeserializeOwned, Shape: DeserializeOwned>(
+    bytes: &[u8],
+    context: impl Into<String>,
+) -> Result<T, KumoError> {
+    let context = context.into();
+    serde_json::from_slice::<Shape>(bytes).map_err(|e| KumoError::store(context.clone(), e))?;
+    serde_json::from_slice(bytes).map_err(|e| KumoError::store(context, e))
+}
+
 fn load_request(stored: StoredFrontierRequest) -> Result<FrontierRequest, KumoError> {
     // The shared decoder uses SystemTime addition. Check the persisted delay
     // first so an out-of-range timestamp returns a store error on every platform.
@@ -259,8 +347,22 @@ fn load_request(stored: StoredFrontierRequest) -> Result<FrontierRequest, KumoEr
             "invalid stored request schedule timestamp",
         ));
     }
+    // CrawlRequest stores one value per header name. Both legacy writers
+    // emitted that representation, so reject records the decoder would
+    // otherwise silently collapse.
+    if let Some(headers) = fields["request"]["headers"].as_array() {
+        let mut names = HashSet::with_capacity(headers.len());
+        for header in headers {
+            if let Some(name) = header["name"].as_str()
+                && !names.insert(name.to_ascii_lowercase())
+            {
+                return Err(KumoError::store_msg("duplicate stored request header name"));
+            }
+        }
+    }
     FrontierRequest::try_from(stored).map_err(KumoError::store_msg)
 }
+
 #[derive(Debug, Clone)]
 struct ActiveLease {
     id: FrontierLeaseId,
@@ -424,7 +526,25 @@ fn create_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), KumoError
     }
 }
 
-fn write_and_sync_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf, KumoError> {
+#[derive(Clone, Copy)]
+enum FailedCommitArtifacts {
+    Remove,
+    Preserve,
+}
+
+impl FailedCommitArtifacts {
+    fn remove(self, path: &Path, reason: &'static str) {
+        if matches!(self, Self::Remove) {
+            best_effort_remove_owned(path, reason);
+        }
+    }
+}
+
+fn write_and_sync_temp_file(
+    target_path: &Path,
+    bytes: &[u8],
+    failed_artifacts: FailedCommitArtifacts,
+) -> Result<PathBuf, KumoError> {
     let (tmp_path, mut tmp) = create_unique_temp_file(target_path)?;
 
     let write_and_sync = (|| -> Result<(), KumoError> {
@@ -439,7 +559,9 @@ fn write_and_sync_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf,
     drop(tmp);
 
     if let Err(err) = write_and_sync {
-        let _ = fs::remove_file(&tmp_path);
+        if matches!(failed_artifacts, FailedCommitArtifacts::Remove) {
+            let _ = fs::remove_file(&tmp_path);
+        }
         return Err(err);
     }
 
@@ -767,8 +889,11 @@ fn read_and_validate_v2_state(
         )));
     }
 
-    let snapshot: FormatV2Snapshot = serde_json::from_slice(&snapshot_bytes)
-        .map_err(|e| KumoError::store(format!("parse {expected_snapshot_file}"), e))?;
+    let snapshot: FormatV2Snapshot =
+        decode_with_request_shape::<_, ObjectShape<SnapshotRequestsShape>>(
+            &snapshot_bytes,
+            format!("parse {expected_snapshot_file}"),
+        )?;
 
     if snapshot.format_version != FORMAT_VERSION {
         return Err(KumoError::store_msg(format!(
@@ -882,7 +1007,12 @@ struct CommitCursor {
 }
 
 impl CommitCursor {
-    fn commit(&mut self, dir: &Path, snapshot: FormatV2Snapshot) -> Result<(), CommitError> {
+    fn commit(
+        &mut self,
+        dir: &Path,
+        snapshot: FormatV2Snapshot,
+        failed_artifacts: FailedCommitArtifacts,
+    ) -> Result<(), CommitError> {
         let next_gen = self.next_generation;
         if next_gen == 0 {
             return Err(CommitError::PreCommit(KumoError::store_msg(
@@ -941,12 +1071,12 @@ impl CommitCursor {
             .map_err(|e| CommitError::PreCommit(KumoError::store("serialize manifest", e)))?;
 
         // Step 1: Write and sync immutable snapshot staging file.
-        let snap_tmp = write_and_sync_temp_file(&snap_path, &snapshot_bytes)
+        let snap_tmp = write_and_sync_temp_file(&snap_path, &snapshot_bytes, failed_artifacts)
             .map_err(CommitError::PreCommit)?;
 
         // Step 2: Publish canonical immutable snapshot file (never overwriting existing).
         if let Err(err) = fs::rename(&snap_tmp, &snap_path) {
-            best_effort_remove_owned(&snap_tmp, "pre_commit_snap_rename_failed");
+            failed_artifacts.remove(&snap_tmp, "pre_commit_snap_rename_failed");
             return Err(CommitError::PreCommit(KumoError::store(
                 format!("rename {}", snap_path.display()),
                 err,
@@ -961,24 +1091,25 @@ impl CommitCursor {
         // Step 3: Sync parent directory so the snapshot entry is durable before
         // `manifest.json` points to it (no-op on non-Unix).
         if let Err(err) = sync_parent_dir(&snap_path) {
-            best_effort_remove_owned(&snap_path, "pre_commit_snap_dir_sync_failed");
+            failed_artifacts.remove(&snap_path, "pre_commit_snap_dir_sync_failed");
             return Err(CommitError::PreCommit(err));
         }
 
         // Step 4: Write and sync manifest staging file.
         let manifest_path = dir.join(MANIFEST_FILE_NAME);
-        let manifest_tmp = match write_and_sync_temp_file(&manifest_path, &manifest_bytes) {
-            Ok(tmp) => tmp,
-            Err(err) => {
-                best_effort_remove_owned(&snap_path, "pre_commit_manifest_stage_failed");
-                return Err(CommitError::PreCommit(err));
-            }
-        };
+        let manifest_tmp =
+            match write_and_sync_temp_file(&manifest_path, &manifest_bytes, failed_artifacts) {
+                Ok(tmp) => tmp,
+                Err(err) => {
+                    failed_artifacts.remove(&snap_path, "pre_commit_manifest_stage_failed");
+                    return Err(CommitError::PreCommit(err));
+                }
+            };
 
         // Step 5: Authoritative commit point — atomically replace `manifest.json`.
         if let Err(err) = fs::rename(&manifest_tmp, &manifest_path) {
-            best_effort_remove_owned(&manifest_tmp, "pre_commit_manifest_rename_failed");
-            best_effort_remove_owned(&snap_path, "pre_commit_manifest_rename_failed");
+            failed_artifacts.remove(&manifest_tmp, "pre_commit_manifest_rename_failed");
+            failed_artifacts.remove(&snap_path, "pre_commit_manifest_rename_failed");
             return Err(CommitError::PreCommit(KumoError::store(
                 format!("rename {}", manifest_path.display()),
                 err,
@@ -1020,7 +1151,8 @@ impl FrontierState {
             dead_letters: self.dead_letters.clone(),
             seen: self.seen_exact.iter().cloned().collect(),
         };
-        self.disk.commit(dir, snapshot)
+        self.disk
+            .commit(dir, snapshot, FailedCommitArtifacts::Remove)
     }
 
     fn reclaim_expired_leases(&mut self, now: SystemTime) {
@@ -1197,16 +1329,164 @@ fn canonical_migration_dir(path: &Path, label: &str) -> Result<PathBuf, KumoErro
     let canonical = fs::canonicalize(path)
         .map_err(|e| KumoError::store(format!("canonicalize {label} directory"), e))?;
     #[cfg(windows)]
-    if !matches!(
-        canonical.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
-    ) {
-        return Err(KumoError::store_msg(format!(
-            "{label} must resolve to a local drive"
-        )));
+    {
+        use std::path::Prefix;
+        let drive = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    Some(letter.to_ascii_uppercase())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if drive(&canonical).is_none()
+            || drive(&canonical) != drive(path)
+            || canonical.components().skip(1).ne(path.components().skip(1))
+        {
+            return Err(KumoError::store_msg(format!(
+                "{label} must use its direct canonical local drive path"
+            )));
+        }
     }
     Ok(canonical)
+}
+
+fn supported_migration_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_MIGRATION_NAME_LEN
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return false;
+    }
+    // Keep the reservation and its destination unambiguous on Windows.
+    let upper = name.to_ascii_uppercase();
+    !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(*prefix)
+                .is_some_and(|suffix| suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+        })
+}
+
+fn migration_reservation_path(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    #[cfg(windows)]
+    let name = name.trim_end_matches(['.', ' ']);
+    // Probe plausible aliases too, without appending to arbitrarily long
+    // ordinary frontier names. Migration itself accepts short ASCII names.
+    if name.len() > 3 * MAX_MIGRATION_NAME_LEN || name.chars().nth(MAX_MIGRATION_NAME_LEN).is_some()
+    {
+        return None;
+    }
+    Some(dir.with_file_name(format!("{MIGRATION_RESERVATION_PREFIX}{name}")))
+}
+
+fn migration_destination_name(dir: &Path) -> Result<&str, KumoError> {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| supported_migration_name(name))
+        .ok_or_else(|| KumoError::store_msg(
+            "migration destination name must use 1 to 64 ASCII letters, digits, hyphens or underscores and must not be a device name",
+        ))
+}
+
+fn migration_marker_contents(dir: &Path) -> Result<String, KumoError> {
+    let name = migration_destination_name(dir)?;
+    Ok(format!("{MIGRATION_MARKER_VERSION}\n{name}\n"))
+}
+
+fn marker_matches(file: &fs::File, expected: &[u8]) -> std::io::Result<bool> {
+    let mut contents = Vec::with_capacity(expected.len() + 1);
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut contents)?;
+    Ok(contents == expected)
+}
+
+fn has_migration_reservation(dir: &Path) -> Result<bool, KumoError> {
+    let Some(path) = migration_reservation_path(dir) else {
+        return Ok(false);
+    };
+    let contextual = |err| {
+        KumoError::store(
+            format!("read migration reservation {}", path.display()),
+            err,
+        )
+    };
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(contextual(err)),
+    };
+    if !is_regular_file(&metadata) || fs::canonicalize(&path).map_err(contextual)? != path {
+        return Err(KumoError::store_msg(format!(
+            "invalid or aliased migration reservation {}",
+            path.display()
+        )));
+    }
+    let file = fs::File::open(&path).map_err(contextual)?;
+    if !marker_matches(&file, migration_marker_contents(dir)?.as_bytes()).map_err(contextual)? {
+        return Err(KumoError::store_msg(format!(
+            "malformed migration reservation {}",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+fn incomplete_migration(dir: &Path) -> KumoError {
+    KumoError::store_msg(format!(
+        "migration reservation for {} has no valid committed destination; keep it offline for inspection",
+        dir.display()
+    ))
+}
+
+fn check_missing_frontier_reservation(dir: &Path) -> Result<(), KumoError> {
+    // Check the first missing directory below an existing parent before
+    // create_dir_all can create it, even when opening a nested path.
+    for missing in dir.ancestors() {
+        let Some(parent) = missing.parent() else {
+            break;
+        };
+        let Some(name) = missing.file_name() else {
+            continue;
+        };
+        let parent = match fs::canonicalize(parent) {
+            Ok(parent) => parent,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(KumoError::store("resolve frontier directory parent", err)),
+        };
+        let candidate = parent.join(name);
+        return if has_migration_reservation(&candidate)? {
+            Err(incomplete_migration(&candidate))
+        } else {
+            Ok(())
+        };
+    }
+    Ok(())
+}
+
+fn reserve_migration_destination(dir: &Path) -> Result<(), KumoError> {
+    let path = migration_reservation_path(dir)
+        .ok_or_else(|| KumoError::store_msg("unsupported migration reservation path"))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            KumoError::store(
+                format!("create migration reservation {}", path.display()),
+                e,
+            )
+        })?;
+    file.write_all(migration_marker_contents(dir)?.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            KumoError::store(format!("write migration reservation {}", path.display()), e)
+        })?;
+    sync_parent_dir(&path)
 }
 
 fn require_absent_destination(path: &Path) -> Result<(), KumoError> {
@@ -1345,11 +1625,7 @@ fn inspect_legacy_dir(canon_dir: &Path, label: &str) -> Result<LegacyLayout, Kum
     }
 }
 
-fn read_verified_legacy_file(
-    canon_dir: &Path,
-    filename: &str,
-    label: &str,
-) -> Result<Vec<u8>, KumoError> {
+fn open_legacy_file(canon_dir: &Path, filename: &str, label: &str) -> Result<fs::File, KumoError> {
     let path = canon_dir.join(filename);
     let meta = fs::symlink_metadata(&path)
         .map_err(|e| KumoError::store(format!("inspect {label} {filename}"), e))?;
@@ -1367,7 +1643,57 @@ fn read_verified_legacy_file(
             canon_dir.display()
         )));
     }
-    fs::read(&canon_path).map_err(|e| KumoError::store(format!("read {label} {filename}"), e))
+    let file = fs::File::open(&canon_path)
+        .map_err(|e| KumoError::store(format!("open {label} {filename}"), e))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| KumoError::store(format!("inspect opened {label} {filename}"), e))?;
+    if !is_regular_file(&opened) {
+        return Err(KumoError::store_msg(format!(
+            "opened {label} {filename} is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    if file_identity(&opened) != file_identity(&meta) {
+        return Err(KumoError::store_msg(format!(
+            "{label} {filename} changed during open"
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn verify_backup_file_identity(source: &[fs::File], backup: &[fs::File]) -> Result<(), KumoError> {
+    let opened_identity = |file: &fs::File| {
+        file.metadata()
+            .map(|metadata| file_identity(&metadata))
+            .map_err(|e| KumoError::store("inspect opened legacy file identity", e))
+    };
+    let source_ids = source
+        .iter()
+        .map(opened_identity)
+        .collect::<Result<HashSet<_>, _>>()?;
+    for file in backup {
+        if source_ids.contains(&opened_identity(file)?) {
+            return Err(KumoError::store_msg(
+                "legacy source and verified backup share a file identity",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_legacy_file(mut file: fs::File, filename: &str, label: &str) -> Result<Vec<u8>, KumoError> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| KumoError::store(format!("read {label} {filename}"), e))?;
+    Ok(bytes)
 }
 
 /// File-backed frontier that persists queue state to disk in crash-consistent
@@ -1466,12 +1792,14 @@ impl FileFrontier {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(KumoError::store_msg("frontier path is not a directory")),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                check_missing_frontier_reservation(&dir)?;
                 fs::create_dir_all(&dir).map_err(|e| KumoError::store("create frontier dir", e))?;
             }
             Err(err) => return Err(KumoError::store("inspect frontier directory", err)),
         }
         let dir = fs::canonicalize(dir)
             .map_err(|e| KumoError::store("canonicalize frontier directory", e))?;
+        let reserved_migration = has_migration_reservation(&dir)?;
         // Reject legacy state without adding a lock file to a migration input.
         let lock_exists = match fs::symlink_metadata(dir.join(LOCK_FILE_NAME)) {
             Ok(_) => true,
@@ -1479,12 +1807,22 @@ impl FileFrontier {
             Err(err) => return Err(KumoError::store("inspect frontier.lock", err)),
         };
         if !lock_exists {
+            if reserved_migration {
+                return Err(incomplete_migration(&dir));
+            }
             scan_frontier_dir(&dir)?.validate(&dir, false)?;
         }
 
         let lock_file = acquire_exclusive_lock(&dir, false)?;
         let scan = scan_frontier_dir(&dir)?;
         scan.validate(&dir, lock_exists)?;
+        if reserved_migration
+            && (!scan.has_manifest
+                || !marker_matches(&lock_file, migration_marker_contents(&dir)?.as_bytes())
+                    .map_err(|e| KumoError::store("read migration marker in frontier.lock", e))?)
+        {
+            return Err(incomplete_migration(&dir));
+        }
         let mut bloom =
             Bloom::new_for_fp_rate(BLOOM_CAPACITY, 0.001).expect("valid bloom filter parameters");
 
@@ -1636,11 +1974,13 @@ impl FileFrontier {
     ///   paths offline and in place until migration completes.
     /// - `source`, `destination`, and `verified_backup` must be distinct,
     ///   non-overlapping canonical directories without symlink escapes or
-    ///   ambiguous paths. On Windows, use local drive paths.
+    ///   ambiguous paths. On Windows, use direct canonical local drive paths
+    ///   and verify independently that the backup is a physical copy.
     /// - `source` and `verified_backup` are accessed strictly read-only and are
     ///   never modified, locked, renamed, or deleted.
     /// - `destination` must not exist yet, while its parent directory must
-    ///   already exist.
+    ///   already exist. Its name must use 1 to 64 ASCII letters, digits, hyphens
+    ///   or underscores and must not be a Windows device name.
     /// - Only the published `kumo 0.5.0` two-file layout (`queue.json` +
     ///   `seen.json`) and the complete unreleased `main` four-file layout
     ///   (`queue.json` + `seen.json` + `leases.json` + `dead_letters.json`)
@@ -1649,9 +1989,13 @@ impl FileFrontier {
     /// - Exact file presence and raw bytes are verified between `source` and
     ///   `verified_backup`, and the same validated in-memory bytes are used to
     ///   construct Format v2 generation `1`.
-    /// - On failure after `destination` is created, this method never
-    ///   automatically deletes or retries `destination`. Keep an interrupted
-    ///   destination offline and choose a new unused path for a retry.
+    /// - Unix verifies source/backup file identity from the opened handles.
+    ///   Windows verifies the layout and bytes.
+    /// - A sibling reservation is synced before destination creation. Keep any
+    ///   interrupted destination and marker in place for inspection, and
+    ///   choose a new unused path for a retry. Successful migrations retain the
+    ///   marker. Remove it manually only after confirmed success with all users
+    ///   of the destination stopped.
     /// - Backup equality verifies only that `source` and `verified_backup`
     ///   matched byte-for-byte at migration time; it is **not** proof of
     ///   power-loss durability, historical consistency, or repair of an
@@ -1672,7 +2016,7 @@ impl FileFrontier {
                 .expect("absolute path with directory name"),
             "destination parent",
         )?;
-        let canon_dest = canon_parent.join(destination.file_name().expect("directory name"));
+        let canon_dest = canon_parent.join(migration_destination_name(&destination)?);
         require_disjoint_dirs(&canon_source, &canon_backup)?;
         require_separate_destination(&canon_source, &canon_parent)?;
         require_separate_destination(&canon_backup, &canon_parent)?;
@@ -1685,11 +2029,24 @@ impl FileFrontier {
             ));
         }
 
-        let mut verified_files = Vec::with_capacity(source_layout.files().len());
-        for &filename in source_layout.files() {
-            let source_bytes = read_verified_legacy_file(&canon_source, filename, "source")?;
-            let backup_bytes =
-                read_verified_legacy_file(&canon_backup, filename, "verified_backup")?;
+        let names = source_layout.files();
+        let open_inputs = |dir: &Path, label: &str| {
+            names
+                .iter()
+                .map(|name| open_legacy_file(dir, name, label))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let source_files = open_inputs(&canon_source, "source")?;
+        let backup_files = open_inputs(&canon_backup, "verified backup")?;
+        #[cfg(unix)]
+        verify_backup_file_identity(&source_files, &backup_files)?;
+
+        let mut verified_files = Vec::with_capacity(names.len());
+        for (&filename, (source_file, backup_file)) in
+            names.iter().zip(source_files.into_iter().zip(backup_files))
+        {
+            let source_bytes = read_legacy_file(source_file, filename, "source")?;
+            let backup_bytes = read_legacy_file(backup_file, filename, "verified backup")?;
             if source_bytes != backup_bytes {
                 return Err(KumoError::store_msg(format!(
                     "legacy file '{filename}' contents differ between source and verified_backup"
@@ -1697,7 +2054,6 @@ impl FileFrontier {
             }
             verified_files.push((filename, source_bytes));
         }
-
         let bytes_for = |target: &str| -> Result<&[u8], KumoError> {
             verified_files
                 .iter()
@@ -1710,8 +2066,10 @@ impl FileFrontier {
 
         // Parse and strictly validate using the exact verified in-memory bytes.
         let mut queue: VecDeque<StoredFrontierRequest> =
-            serde_json::from_slice(bytes_for(LEGACY_QUEUE_FILE)?)
-                .map_err(|e| KumoError::store("parse queue.json", e))?;
+            decode_with_request_shape::<_, Vec<ObjectShape<FrontierRequestShape>>>(
+                bytes_for(LEGACY_QUEUE_FILE)?,
+                "parse queue.json",
+            )?;
         for request in &queue {
             load_request(request.clone())?;
         }
@@ -1722,8 +2080,10 @@ impl FileFrontier {
             LegacyLayout::PublishedV050TwoFile => Vec::new(),
             LegacyLayout::MainFourFile => {
                 let stored_leases: Vec<StoredFrontierLease> =
-                    serde_json::from_slice(bytes_for(LEGACY_LEASES_FILE)?)
-                        .map_err(|e| KumoError::store("parse leases.json", e))?;
+                    decode_with_request_shape::<_, Vec<ObjectShape<LeaseOrDeadLetterShape>>>(
+                        bytes_for(LEGACY_LEASES_FILE)?,
+                        "parse leases.json",
+                    )?;
                 validate_stored_leases(&stored_leases)?;
                 for lease in stored_leases.into_iter().rev() {
                     load_request(lease.request.clone())?;
@@ -1731,27 +2091,29 @@ impl FileFrontier {
                 }
 
                 let dead_letters: Vec<StoredDeadLetter> =
-                    serde_json::from_slice(bytes_for(LEGACY_DEAD_LETTERS_FILE)?)
-                        .map_err(|e| KumoError::store("parse dead_letters.json", e))?;
+                    decode_with_request_shape::<_, Vec<ObjectShape<LeaseOrDeadLetterShape>>>(
+                        bytes_for(LEGACY_DEAD_LETTERS_FILE)?,
+                        "parse dead_letters.json",
+                    )?;
                 validate_stored_dead_letters(&dead_letters)?;
                 dead_letters
             }
         };
 
-        // Create destination directory atomically. If any subsequent step fails,
-        // never delete or retry partial destination state; operator recovery applies.
-        fs::create_dir(&canon_dest).map_err(|e| {
-            KumoError::store(
-                format!("create destination directory {}", canon_dest.display()),
-                e,
-            )
-        })?;
-
         let write_result = (|| -> Result<(), KumoError> {
+            // Publish the reservation before the destination can look fresh.
+            // create_dir still provides the final atomic no-overwrite check.
+            reserve_migration_destination(&canon_dest)?;
+            fs::create_dir(&canon_dest).map_err(|e| {
+                KumoError::store(
+                    format!("create destination directory {}", canon_dest.display()),
+                    e,
+                )
+            })?;
             let mut lock = acquire_exclusive_lock(&canon_dest, true)?;
             // Keep a marker in the lock file so a destination with persistence
             // work begun and no manifest cannot be reopened as an empty frontier.
-            lock.write_all(b"migration\n")
+            lock.write_all(migration_marker_contents(&canon_dest)?.as_bytes())
                 .and_then(|()| lock.sync_all())
                 .map_err(|e| KumoError::store("record migration in frontier.lock", e))?;
             let mut cursor = CommitCursor {
@@ -1770,6 +2132,7 @@ impl FileFrontier {
                         dead_letters,
                         seen,
                     },
+                    FailedCommitArtifacts::Preserve,
                 )
                 .map_err(|commit_err| match commit_err {
                     CommitError::PreCommit(err) | CommitError::PostCommitSyncUncertain(err) => err,
