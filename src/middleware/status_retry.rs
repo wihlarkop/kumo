@@ -6,10 +6,59 @@ use crate::{error::KumoError, extract::Response};
 use super::{FetchRequest, Middleware};
 use reqwest::header::{HeaderValue, RETRY_AFTER};
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::Mutex,
     time::{Duration, SystemTime},
 };
+
+#[derive(Clone, Copy)]
+struct EngineRetryDelayLookup {
+    middleware_index: usize,
+    hint: Option<(usize, Duration)>,
+}
+
+thread_local! {
+    static ENGINE_RETRY_DELAY_LOOKUP: Cell<Option<EngineRetryDelayLookup>> = const {
+        Cell::new(None)
+    };
+}
+
+/// Run one synchronous middleware delay hook with the engine-attempt context.
+/// The previous context is restored even if a custom hook panics.
+pub(super) fn with_engine_retry_delay_lookup<T>(
+    middleware_index: usize,
+    hint: Option<(usize, Duration)>,
+    callback: impl FnOnce() -> T,
+) -> T {
+    let previous = ENGINE_RETRY_DELAY_LOOKUP.with(|context| {
+        context.replace(Some(EngineRetryDelayLookup {
+            middleware_index,
+            hint,
+        }))
+    });
+
+    struct Restore(Option<EngineRetryDelayLookup>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ENGINE_RETRY_DELAY_LOOKUP.with(|context| context.set(self.0));
+        }
+    }
+
+    let _restore = Restore(previous);
+    callback()
+}
+
+fn engine_retry_delay_hint() -> Option<Option<Duration>> {
+    ENGINE_RETRY_DELAY_LOOKUP.with(|context| {
+        context.get().map(|lookup| {
+            lookup
+                .hint
+                .filter(|(index, _)| *index == lookup.middleware_index)
+                .map(|(_, delay)| delay)
+        })
+    })
+}
 
 /// Default HTTP status codes that should trigger an automatic retry.
 const DEFAULT_RETRY_CODES: &[u16] = &[429, 500, 502, 503, 504];
@@ -149,16 +198,22 @@ impl Middleware for StatusRetry {
         request: &FetchRequest,
         response: &mut Response,
     ) -> Result<(), KumoError> {
-        self.check_response(
-            response,
-            request.managed_identity().unwrap_or_else(|| response.url()),
-        )
+        let url = request.managed_identity().unwrap_or_else(|| response.url());
+        if request.retry_hint_enabled() {
+            self.check_response_with_attempt_hint(request, response, url)
+        } else {
+            self.check_response(response, url)
+        }
     }
 
     fn retry_delay(&self, _url: &str, error: &KumoError) -> Option<Duration> {
         let KumoError::HttpStatus { status, url } = error else {
             return None;
         };
+
+        if let Some(hint) = engine_retry_delay_hint() {
+            return hint;
+        }
 
         self.retry_after
             .lock()
@@ -168,22 +223,45 @@ impl Middleware for StatusRetry {
 }
 
 impl StatusRetry {
-    fn check_response(&self, response: &Response, url: &str) -> Result<(), KumoError> {
-        // Pattern rules are checked first; the first match takes precedence.
+    fn should_retry(&self, status: u16, url: &str) -> bool {
+        // Pattern rules are checked first; the first matching pattern wins.
         for (pattern, codes) in &self.patterns {
             if pattern.is_match(url) {
-                return if codes.contains(&response.status()) {
-                    Err(self.error_for_response(response, url))
-                } else {
-                    Ok(()) // Pattern matched but status not in this rule's retry set.
-                };
+                return codes.contains(&status);
             }
         }
+        self.codes.contains(&status)
+    }
 
-        // No pattern matched - fall back to global codes.
-        if self.codes.contains(&response.status()) {
-            return Err(self.error_for_response(response, url));
+    fn check_response(&self, response: &Response, url: &str) -> Result<(), KumoError> {
+        if self.should_retry(response.status(), url) {
+            Err(self.error_for_response(response, url))
+        } else {
+            Ok(())
         }
-        Ok(())
+    }
+
+    fn check_response_with_attempt_hint(
+        &self,
+        request: &FetchRequest,
+        response: &Response,
+        url: &str,
+    ) -> Result<(), KumoError> {
+        if !self.should_retry(response.status(), url) {
+            return Ok(());
+        }
+
+        if let Some(delay) = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after)
+        {
+            request.record_retry_hint(delay);
+        }
+
+        Err(KumoError::HttpStatus {
+            status: response.status(),
+            url: url.to_string(),
+        })
     }
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::error::{KumoError, ManagedHttpError};
+use crate::error::{ErrorPolicy, KumoError, ManagedHttpError};
 
 const JITTER_FRACTION: f64 = 0.25;
 
@@ -27,6 +27,21 @@ pub struct RetryPolicy {
     /// Empty = retry any `HttpStatus` or `Fetch` error.
     /// Non-empty = only retry `HttpStatus` where the code is in this list.
     pub(crate) retriable_statuses: Vec<u16>,
+}
+
+/// The retry or terminal outcome selected for one failed request attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryDecision {
+    /// The automatic retry policy selected and permitted a retry.
+    Automatic,
+    /// The spider selected a retry after the automatic policy declined it.
+    Spider { max_attempts: u32 },
+    /// The spider explicitly requested that the crawl abort.
+    Abort,
+    /// No retry applies; the failure is terminal for this request.
+    Terminal { retry_exhausted: bool },
+    /// A retry would otherwise apply, but the crawl has stopped accepting work.
+    Suppressed,
 }
 
 impl RetryPolicy {
@@ -192,5 +207,45 @@ impl RetryPolicy {
 
     pub(crate) fn is_retriable(&self, err: &KumoError) -> bool {
         self.is_retriable_error(err)
+    }
+
+    /// Select the outcome for a failed attempt without invoking spider policy
+    /// when an automatic retry takes precedence.
+    pub(crate) fn decide(
+        &self,
+        error: &KumoError,
+        retry_count: u32,
+        stopped: bool,
+        spider_policy: impl FnOnce() -> ErrorPolicy,
+    ) -> RetryDecision {
+        let automatic_retriable = self.is_retriable(error);
+        let automatic_exhausted =
+            self.max_attempts > 0 && automatic_retriable && retry_count >= self.max_attempts;
+        let automatic_retry_pending = automatic_retriable && retry_count < self.max_attempts;
+
+        if automatic_retry_pending && !stopped {
+            return RetryDecision::Automatic;
+        }
+
+        match spider_policy() {
+            ErrorPolicy::Abort => RetryDecision::Abort,
+            _ if automatic_retry_pending => RetryDecision::Suppressed,
+            ErrorPolicy::Retry(max_attempts) if self.allows_spider_retry(error) => {
+                if retry_count < max_attempts {
+                    if stopped {
+                        RetryDecision::Suppressed
+                    } else {
+                        RetryDecision::Spider { max_attempts }
+                    }
+                } else {
+                    RetryDecision::Terminal {
+                        retry_exhausted: true,
+                    }
+                }
+            }
+            ErrorPolicy::Retry(_) | ErrorPolicy::Skip => RetryDecision::Terminal {
+                retry_exhausted: automatic_exhausted,
+            },
+        }
     }
 }

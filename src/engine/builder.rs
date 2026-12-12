@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     error::KumoError,
@@ -65,7 +62,8 @@ pub struct CrawlEngine {
     pub(super) cache_ttl: Option<Duration>,
     pub(super) http_client_builder:
         Option<Box<dyn FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send>>,
-    pub(super) stream_cancelled: Option<Arc<AtomicBool>>,
+    pub(super) stream_cancelled: Option<Arc<super::stream::StreamCancellation>>,
+    pub(super) stream_sender: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
     #[cfg(feature = "browser")]
     pub(super) browser: Option<BrowserConfig>,
     #[cfg(feature = "browser")]
@@ -108,6 +106,7 @@ impl Default for CrawlEngine {
             cache_ttl: None,
             http_client_builder: None,
             stream_cancelled: None,
+            stream_sender: None,
             #[cfg(feature = "browser")]
             browser: None,
             #[cfg(feature = "browser")]

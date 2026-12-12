@@ -4,12 +4,13 @@ use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::{
-    error::{ErrorPolicy, KumoError},
+    error::KumoError,
     frontier::{Frontier, memory::MemoryFrontier},
     logging::{event, target},
-    middleware::Middleware,
+    middleware::{Middleware, retry_delay_for_attempt},
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
+    retry::RetryDecision,
     scheduler::{AdmittedRequest, CrawlScheduler, SchedulerPoll},
     stats::CrawlStats,
     store::ItemStore,
@@ -308,6 +309,7 @@ impl CrawlEngine {
                                     lease_expiry: admitted.scheduled.expires_at(),
                                     observer: observer.clone(),
                                     stream_cancelled: None,
+                                    stream_sender: None,
                                 };
                                 let task_id = join_set
                                     .spawn(async move { process_request_once(&queued, ctx).await })
@@ -523,14 +525,15 @@ impl CrawlEngine {
                             scheduler.defer(&scheduled, recovery.delay(), recovery.reason());
                             scheduler.return_deferred(&scheduled).await?;
                         }
-                        Some(Ok((task_id, Err(RequestTaskFailure::Error(e))))) => {
+                        Some(Ok((task_id, Err(RequestTaskFailure::Error { error: e, retry_hint })))) => {
                             let (spider_idx, AdmittedRequest { scheduled, admission }) = task_context
                                 .remove(&task_id)
                                 .expect("joined request tracked before polling");
-                            let queued = scheduled.queued();
-                            let (_, scheduler) = &spider_entries[spider_idx];
                             admission.finish();
+                            let queued = scheduled.queued();
+                            let (spider, scheduler) = &spider_entries[spider_idx];
                             let url = queued.request.url();
+                            let domain = queued.request.stats_domain();
                             if e.kind() == crate::error::KumoErrorKind::Hook {
                                 if let Err(cleanup_error) = scheduler.release(&scheduled).await {
                                     tracing::error!(
@@ -543,42 +546,52 @@ impl CrawlEngine {
                                 }
                                 return Err(e);
                             }
-                            for mw in middleware.iter() {
-                                mw.on_error(url, &e).await;
-                            }
-                            let domain = queued.request.stats_domain();
-                            let retry_policy_exhausted = retry_policy.max_attempts > 0
-                                && retry_policy.is_retriable(&e)
-                                && queued.retry_count >= retry_policy.max_attempts;
-                            let (spider, scheduler) = &spider_entries[spider_idx];
-                            if !shutting_down
-                                && queued.retry_count < retry_policy.max_attempts
-                                && retry_policy.is_retriable(&e)
-                            {
-                                let retry_delay_hint =
-                                    middleware.iter().find_map(|mw| mw.retry_delay(url, &e));
-                                let delay = retry_policy
-                                    .delay_for_with_hint(queued.retry_count, retry_delay_hint);
+                            budgets.mark_if_reached(&mut stats_vec[spider_idx], start);
+                            let decision = retry_policy.decide(
+                                &e,
+                                queued.retry_count,
+                                shutting_down || stats_vec[spider_idx].stop_reason.is_some(),
+                                || spider.on_error(url, &e),
+                            );
+                            let retry = match decision {
+                                RetryDecision::Automatic => Some((
+                                    retry_policy.delay_for_with_hint(
+                                        queued.retry_count,
+                                        retry_delay_for_attempt(&middleware, url, &e, retry_hint),
+                                    ),
+                                    retry_policy.max_attempts,
+                                )),
+                                RetryDecision::Spider { max_attempts } => {
+                                    Some((std::time::Duration::ZERO, max_attempts))
+                                }
+                                _ => None,
+                            };
+                            if let Some((delay, max_attempts)) = retry {
+                                scheduler.push_request_force(
+                                    FrontierRequest::new(
+                                        queued.request.clone(),
+                                        queued.depth,
+                                        queued.retry_count + 1,
+                                    ).scheduled_after(delay),
+                                ).await;
+                                scheduler.check_health().await?;
+                                scheduler.ack(&scheduled).await?;
                                 stats_vec[spider_idx].record_retry(domain);
                                 #[cfg(feature = "otel")]
                                 crate::otel::record_retry_scheduled(
-                                    spider.name(),
-                                    Some(spider_idx),
-                                    domain,
+                                    spider.name(), Some(spider_idx), domain,
                                 );
-                                observer
-                                    .notify_with(|| crate::events::CrawlEvent::RequestRetried {
-                                        spider: spider.name().to_string(),
-                                        spider_index: Some(spider_idx),
-                                        url: url.to_string(),
-                                        domain: domain.to_string(),
-                                        depth: queued.depth,
-                                        attempt: queued.retry_count + 1,
-                                        max_attempts: retry_policy.max_attempts,
-                                        delay,
-                                        error_kind: e.kind(),
-                                    })
-                                    .await?;
+                                observer.notify_with(|| crate::events::CrawlEvent::RequestRetried {
+                                    spider: spider.name().to_string(),
+                                    spider_index: Some(spider_idx),
+                                    url: url.to_string(),
+                                    domain: domain.to_string(),
+                                    depth: queued.depth,
+                                    attempt: queued.retry_count + 1,
+                                    max_attempts,
+                                    delay,
+                                    error_kind: e.kind(),
+                                }).await?;
                                 tracing::info!(
                                     target: target::REQUEST,
                                     event = event::REQUEST_RETRY,
@@ -588,190 +601,92 @@ impl CrawlEngine {
                                     domain = %domain,
                                     depth = queued.depth,
                                     attempt = queued.retry_count + 1,
-                                    max_attempts = retry_policy.max_attempts,
+                                    max_attempts,
                                     retry_in_ms = delay.as_millis(),
                                     error = %e,
                                     error_kind = e.kind().as_str(),
                                     "request.retry"
                                 );
-                                scheduler
-                                    .push_request_force(
-                                        FrontierRequest::new(
-                                            queued.request.clone(),
-                                            queued.depth,
-                                            queued.retry_count + 1,
-                                        )
-                                        .scheduled_after(delay),
-                                    )
-                                    .await;
-                                scheduler.check_health().await?;
-                                scheduler.ack(&scheduled).await?;
+                                continue;
+                            }
+                            if matches!(decision, RetryDecision::Suppressed) {
+                                scheduler.release(&scheduled).await?;
                                 continue;
                             }
 
-                            let mut retry_exhausted_recorded = false;
-                            if retry_policy_exhausted {
+                            let retry_exhausted = matches!(
+                                decision, RetryDecision::Terminal { retry_exhausted: true }
+                            );
+                            for mw in middleware.iter() {
+                                mw.on_error(url, &e).await;
+                            }
+                            if retry_exhausted {
                                 stats_vec[spider_idx].record_retry_exhausted(domain);
                                 #[cfg(feature = "otel")]
                                 crate::otel::record_retry_exhausted(
-                                    spider.name(),
-                                    Some(spider_idx),
-                                    domain,
+                                    spider.name(), Some(spider_idx), domain,
                                 );
-                                retry_exhausted_recorded = true;
                             }
                             stats_vec[spider_idx].record_error_kind(domain, e.kind());
                             #[cfg(feature = "otel")]
                             crate::otel::record_request_failed(
-                                spider.name(),
-                                Some(spider_idx),
-                                domain,
-                                e.kind().as_str(),
+                                spider.name(), Some(spider_idx), domain, e.kind().as_str(),
                             );
-                            observer
-                                .notify_with(|| crate::events::CrawlEvent::RequestFailed {
-                                    spider: spider.name().to_string(),
-                                    spider_index: Some(spider_idx),
-                                    url: url.to_string(),
-                                    domain: domain.to_string(),
-                                    depth: queued.depth,
-                                    attempt: queued.retry_count,
-                                    error_kind: e.kind(),
-                                    retry_exhausted: retry_policy_exhausted,
-                                })
-                                .await?;
-                            budgets.mark_if_reached(&mut stats_vec[spider_idx], start);
-                            match spider.on_error(url, &e) {
-                                ErrorPolicy::Abort => {
-                                    error!(
+                            let notification = observer.notify_with(|| crate::events::CrawlEvent::RequestFailed {
+                                spider: spider.name().to_string(),
+                                spider_index: Some(spider_idx),
+                                url: url.to_string(),
+                                domain: domain.to_string(),
+                                depth: queued.depth,
+                                attempt: queued.retry_count,
+                                error_kind: e.kind(),
+                                retry_exhausted,
+                            }).await;
+                            if matches!(decision, RetryDecision::Abort) {
+                                error!(
+                                    target: target::CRAWL,
+                                    event = event::CRAWL_ABORT,
+                                    spider = spider.name(),
+                                    spider_index = spider_idx,
+                                    url = %url,
+                                    error = %e,
+                                    "crawl.abort"
+                                );
+                                if let Err(cleanup_error) = scheduler.release(&scheduled).await {
+                                    tracing::error!(
                                         target: target::CRAWL,
                                         event = event::CRAWL_ABORT,
-                                        spider = spider.name(),
-                                        spider_index = spider_idx,
-                                        url = %url,
-                                        domain = %domain,
-                                        depth = queued.depth,
-                                        attempt = queued.retry_count,
-                                        error = %e,
-                                        error_kind = e.kind().as_str(),
-                                        "crawl.abort"
-                                    );
-                                    if let Err(cleanup_error) = scheduler.release(&scheduled).await {
-                                        tracing::error!(
-                                            target: target::CRAWL,
-                                            event = event::CRAWL_ABORT,
-                                            error = %cleanup_error,
-                                            primary_error = %e,
-                                            "crawl.request_release_failed"
-                                        );
-                                    }
-                                    return Err(e);
-                                }
-                                ErrorPolicy::Retry(max)
-                                    if retry_policy.allows_spider_retry(&e)
-                                        && queued.retry_count < max =>
-                                {
-                                    observer
-                                        .notify_with(|| crate::events::CrawlEvent::RequestRetried {
-                                            spider: spider.name().to_string(),
-                                            spider_index: Some(spider_idx),
-                                            url: url.to_string(),
-                                            domain: domain.to_string(),
-                                            depth: queued.depth,
-                                            attempt: queued.retry_count + 1,
-                                            max_attempts: max,
-                                            delay: std::time::Duration::ZERO,
-                                            error_kind: e.kind(),
-                                        })
-                                        .await?;
-                                    tracing::info!(
-                                        target: target::REQUEST,
-                                        event = event::REQUEST_RETRY,
-                                        spider = spider.name(),
-                                        spider_index = spider_idx,
-                                        url = %url,
-                                        domain = %domain,
-                                        depth = queued.depth,
-                                        attempt = queued.retry_count + 1,
-                                        max_attempts = max,
-                                        retry_in_ms = 0u128,
-                                        error = %e,
-                                        error_kind = e.kind().as_str(),
-                                        "request.retry"
-                                    );
-                                    if !shutting_down
-                                        && stats_vec[spider_idx].stop_reason.is_none()
-                                    {
-                                        stats_vec[spider_idx].record_retry(domain);
-                                        #[cfg(feature = "otel")]
-                                        crate::otel::record_retry_scheduled(
-                                            spider.name(),
-                                            Some(spider_idx),
-                                            domain,
-                                        );
-                                        scheduler
-                                            .push_request_force(FrontierRequest::new(
-                                                queued.request.clone(),
-                                                queued.depth,
-                                                queued.retry_count + 1,
-                                            ))
-                                            .await;
-                                        scheduler.check_health().await?;
-                                        scheduler.ack(&scheduled).await?;
-                                        continue;
-                                    }
-                                }
-                                ErrorPolicy::Retry(_)
-                                    if retry_policy.allows_spider_retry(&e) =>
-                                {
-                                    if !retry_exhausted_recorded {
-                                        stats_vec[spider_idx].record_retry_exhausted(domain);
-                                        #[cfg(feature = "otel")]
-                                        crate::otel::record_retry_exhausted(
-                                            spider.name(),
-                                            Some(spider_idx),
-                                            domain,
-                                        );
-                                        retry_exhausted_recorded = true;
-                                    }
-                                    tracing::warn!(
-                                        target: target::REQUEST,
-                                        event = event::REQUEST_RETRY_EXHAUSTED,
-                                        spider = spider.name(),
-                                        spider_index = spider_idx,
-                                        url = %url,
-                                        domain = %domain,
-                                        depth = queued.depth,
-                                        attempt = queued.retry_count,
-                                        max_attempts = retry_policy.max_attempts,
-                                        error = %e,
-                                        error_kind = e.kind().as_str(),
-                                        "request.retry_exhausted"
+                                        error = %cleanup_error,
+                                        primary_error = %e,
+                                        "crawl.request_release_failed"
                                     );
                                 }
-                                ErrorPolicy::Retry(_) | ErrorPolicy::Skip => {
-                                    tracing::warn!(
-                                        target: target::REQUEST,
-                                        event = event::REQUEST_SKIP,
-                                        spider = spider.name(),
-                                        spider_index = spider_idx,
-                                        url = %url,
-                                        domain = %domain,
-                                        depth = queued.depth,
-                                        attempt = queued.retry_count,
-                                        error = %e,
-                                        error_kind = e.kind().as_str(),
-                                        "request.skip"
-                                    );
-                                }
+                                return Err(e);
                             }
-                            if retry_exhausted_recorded {
-                                scheduler
-                                    .dead_letter(
-                                        &scheduled,
-                                        crate::frontier::DeadLetterReason::RetryExhausted,
-                                    )
-                                    .await?;
+                            notification?;
+                            budgets.mark_if_reached(&mut stats_vec[spider_idx], start);
+                            tracing::warn!(
+                                target: target::REQUEST,
+                                event = if retry_exhausted {
+                                    event::REQUEST_RETRY_EXHAUSTED
+                                } else {
+                                    event::REQUEST_SKIP
+                                },
+                                spider = spider.name(),
+                                spider_index = spider_idx,
+                                url = %url,
+                                domain = %domain,
+                                depth = queued.depth,
+                                attempt = queued.retry_count,
+                                error = %e,
+                                error_kind = e.kind().as_str(),
+                                "request terminated"
+                            );
+                            if retry_exhausted {
+                                scheduler.dead_letter(
+                                    &scheduled,
+                                    crate::frontier::DeadLetterReason::RetryExhausted,
+                                ).await?;
                             } else {
                                 scheduler.ack(&scheduled).await?;
                             }

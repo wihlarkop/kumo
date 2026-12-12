@@ -18,6 +18,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use std::{
+    sync::Arc,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -75,6 +76,7 @@ pub struct FetchRequest {
     url: String,
     proxy_assignment: Option<proxy::ProxyAssignmentGuard>,
     managed_identity: Option<String>,
+    retry_hint: Option<std::sync::Mutex<Option<Duration>>>,
     pub method: Method,
     pub headers: HeaderMap,
     pub body: Option<Vec<u8>>,
@@ -90,6 +92,7 @@ impl FetchRequest {
             url: url.into(),
             proxy_assignment: None,
             managed_identity: None,
+            retry_hint: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
@@ -124,6 +127,33 @@ impl FetchRequest {
         self.managed_identity.as_deref()
     }
 
+    /// Enable per-attempt retry hint capture for the engine-owned fetch path.
+    pub(crate) fn enable_retry_hint(&mut self) {
+        self.retry_hint = Some(std::sync::Mutex::new(None));
+    }
+
+    pub(crate) fn retry_hint_enabled(&self) -> bool {
+        self.retry_hint.is_some()
+    }
+
+    /// Record a delay hint on the current fetch attempt, if capture is enabled.
+    pub(crate) fn record_retry_hint(&self, delay: Duration) -> bool {
+        let Some(hint) = &self.retry_hint else {
+            return false;
+        };
+        *hint.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(delay);
+        true
+    }
+
+    /// Take the retry hint recorded for this fetch attempt.
+    pub(crate) fn take_retry_hint(&self) -> Option<Duration> {
+        self.retry_hint.as_ref().and_then(|hint| {
+            hint.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        })
+    }
+
     pub(crate) fn validate_proxy_assignment(&mut self) {
         if self
             .proxy_assignment
@@ -156,6 +186,7 @@ impl FetchRequest {
             url: request.url().to_string(),
             proxy_assignment: None,
             managed_identity: None,
+            retry_hint: None,
             method: request.method_ref().clone(),
             headers: request.headers().clone(),
             body: request.body_bytes().map(ToOwned::to_owned),
@@ -209,4 +240,26 @@ pub trait Middleware: Send + Sync {
     fn retry_delay(&self, _url: &str, _error: &KumoError) -> Option<Duration> {
         None
     }
+}
+
+/// Resolve the first retry delay in registration order for one engine attempt.
+///
+/// The attempt-local hint is associated with the middleware index that
+/// produced the failing response. `StatusRetry` suppresses its legacy URL/status
+/// lookup while this synchronous engine lookup is active.
+pub(crate) fn retry_delay_for_attempt(
+    middleware: &[Arc<dyn Middleware>],
+    url: &str,
+    error: &KumoError,
+    hint: Option<(usize, Duration)>,
+) -> Option<Duration> {
+    for (index, middleware) in middleware.iter().enumerate() {
+        let delay = status_retry::with_engine_retry_delay_lookup(index, hint, || {
+            middleware.retry_delay(url, error)
+        });
+        if delay.is_some() {
+            return delay;
+        }
+    }
+    None
 }
