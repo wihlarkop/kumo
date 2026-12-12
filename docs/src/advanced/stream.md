@@ -82,7 +82,14 @@ CrawlEngine::builder()
 ```
 
 !!! note
-    `.store()` and `.store_buffer()` are ignored when using `.stream()` — the bounded stream channel is the only item queue.
+    `.store()` and `.store_buffer()` are ignored when using `.stream()` — the
+    bounded stream channel is the only item queue. `stream()` is rejected for
+    every frontier whose `supports_leases()` is true, because channel
+    acceptance is not a consumer commit acknowledgement. Use `.run()` with a
+    supported SQL store when requests must remain recoverable until output is
+    acknowledged. With a non-lease frontier, the stream consumer is responsible
+    for persisting and replaying downstream work; the engine does not acknowledge
+    consumer-side commits.
 
 ## When to Use Stream vs Store
 

@@ -156,11 +156,16 @@ ANTHROPIC_API_KEY=sk-ant-... cargo run --example llm_fallback --features claude,
 
 Combines the production defaults most crawlers need: robots.txt, per-domain
 concurrency, per-domain delay, jitter, `Retry-After` aware retries,
-`StatusRetry`, persistent `FileFrontier` recovery state, metrics, and JSONL
-storage.
+`StatusRetry`, metrics, and output storage. The default build uses the
+in-memory frontier with JSONL; the resumable mode uses `FileFrontier` with a
+file-backed SQLite store. Lease-backed crawls do not support JSONL output.
 
 ```bash
-cargo run --example production_crawler --features persistence
+# MemoryFrontier + JSONL (no request recovery after process exit)
+cargo run --example production_crawler
+
+# FileFrontier + file-backed SqliteStore
+cargo run --example production_crawler --features persistence,sqlite
 ```
 
 ### `crawl_events.rs` - typed lifecycle events

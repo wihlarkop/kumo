@@ -34,6 +34,16 @@
 - **Browser & stealth fetchers** — headless Chromium via `chromiumoxide` (`browser` feature) and HTTP TLS/HTTP2 fingerprint spoofing (`stealth` feature; see version/MSRV caveats below)
 - **Observability** — typed `CrawlEvent` signals, async `CrawlHook` extension points, `CrawlStats` / `CrawlReport`, periodic metrics logging, and OpenTelemetry OTLP/gRPC export (`otel` feature)
 
+On unreleased `main`, lease-backed `FileFrontier` and `RedisFrontier` crawls
+support the concrete `PostgresStore` and `SqliteStore`, directly or with Kumo's
+managed store buffer. Other stores, custom lease-enabled frontiers, and
+`.stream()` are rejected for lease-backed crawls; the default in-memory
+frontier remains compatible with every store.
+Use a file-backed SQLite database when output must persist across restarts.
+This is backend acknowledgement, not exactly-once delivery or a universal
+power-loss durability guarantee. See [Frontiers](docs/src/frontier.md) and
+[Stores](docs/src/stores.md) for configuration and recovery details.
+
 ## Performance & Benchmarks
 
 Benchmark methodology, fixtures, and harness scripts live in [`benchmark/`](https://github.com/wihlarkop/kumo/tree/main/benchmark). Historical cross-framework snapshot numbers previously shown here conflicted with the committed local baseline and are undergoing provenance reconciliation in [#101](https://github.com/wihlarkop/kumo/issues/101); avoid treating older snapshots as current cross-framework rankings until verified reruns are published.
