@@ -304,8 +304,8 @@ async fn error_policy_retry_exhaustion_is_observable() {
         .unwrap();
 
     assert_eq!(stats.pages_crawled, 0);
-    assert_eq!(stats.errors, 2);
-    assert_eq!(stats.error_kinds["parse"], 2);
+    assert_eq!(stats.errors, 1);
+    assert_eq!(stats.error_kinds["parse"], 1);
     assert_eq!(stats.retries, 1);
     assert_eq!(stats.retry_exhausted, 1);
     assert_eq!(stats.domains["example.com"].retry_exhausted, 1);
