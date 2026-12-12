@@ -218,20 +218,18 @@ impl RetryPolicy {
         stopped: bool,
         spider_policy: impl FnOnce() -> ErrorPolicy,
     ) -> RetryDecision {
-        let automatic_retriable = self.is_retriable_error(error);
+        let automatic_retriable = self.is_retriable(error);
         let automatic_exhausted =
             self.max_attempts > 0 && automatic_retriable && retry_count >= self.max_attempts;
+        let automatic_retry_pending = automatic_retriable && retry_count < self.max_attempts;
 
-        if automatic_retriable && retry_count < self.max_attempts {
-            return if stopped {
-                RetryDecision::Suppressed
-            } else {
-                RetryDecision::Automatic
-            };
+        if automatic_retry_pending && !stopped {
+            return RetryDecision::Automatic;
         }
 
         match spider_policy() {
             ErrorPolicy::Abort => RetryDecision::Abort,
+            _ if automatic_retry_pending => RetryDecision::Suppressed,
             ErrorPolicy::Retry(max_attempts) if self.allows_spider_retry(error) => {
                 if retry_count < max_attempts {
                     if stopped {
