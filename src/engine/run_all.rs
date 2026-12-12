@@ -33,6 +33,16 @@ impl CrawlEngine {
         if self.spiders.is_empty() {
             return Ok(Vec::new());
         }
+        if self.frontier.is_some() {
+            let message = "run_all uses an in-memory frontier per spider and does not support a custom frontier";
+            return Err(KumoError::Store {
+                context: "unsupported frontier configuration for run_all".to_string(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    message,
+                )),
+            });
+        }
 
         let start = std::time::Instant::now();
         let observer = crate::hooks::CrawlObserver::new(
@@ -112,11 +122,16 @@ impl CrawlEngine {
         })
         .await?;
 
-        for (spider, _) in &spider_entries {
-            spider.open().await?;
-        }
-
         let mut stats_vec: Vec<CrawlStats> = (0..n).map(|_| CrawlStats::default()).collect();
+        let mut opened_spiders = Vec::with_capacity(n);
+        let mut join_set: JoinSet<Result<RequestTaskOutput, RequestTaskFailure>> = JoinSet::new();
+        let mut task_context = HashMap::new();
+
+        let run_result: Result<(), KumoError> = async {
+            for (idx, (spider, _)) in spider_entries.iter().enumerate() {
+                spider.open().await?;
+                opened_spiders.push(idx);
+            }
 
         for (idx, (spider, scheduler)) in spider_entries.iter().enumerate() {
             let start_urls = spider.start_urls();
@@ -199,9 +214,6 @@ impl CrawlEngine {
                 }
             }
         }
-
-        let mut join_set: JoinSet<Result<RequestTaskOutput, RequestTaskFailure>> = JoinSet::new();
-        let mut task_context = HashMap::new();
 
         let shutdown = async {
             #[cfg(not(target_arch = "wasm32"))]
@@ -520,7 +532,15 @@ impl CrawlEngine {
                             admission.finish();
                             let url = queued.request.url();
                             if e.kind() == crate::error::KumoErrorKind::Hook {
-                                scheduler.release(&scheduled).await?;
+                                if let Err(cleanup_error) = scheduler.release(&scheduled).await {
+                                    tracing::error!(
+                                        target: target::CRAWL,
+                                        event = event::CRAWL_ABORT,
+                                        error = %cleanup_error,
+                                        primary_error = %e,
+                                        "crawl.hook_request_release_failed"
+                                    );
+                                }
                                 return Err(e);
                             }
                             for mw in middleware.iter() {
@@ -636,7 +656,15 @@ impl CrawlEngine {
                                         error_kind = e.kind().as_str(),
                                         "crawl.abort"
                                     );
-                                    scheduler.release(&scheduled).await?;
+                                    if let Err(cleanup_error) = scheduler.release(&scheduled).await {
+                                        tracing::error!(
+                                            target: target::CRAWL,
+                                            event = event::CRAWL_ABORT,
+                                            error = %cleanup_error,
+                                            primary_error = %e,
+                                            "crawl.request_release_failed"
+                                        );
+                                    }
                                     return Err(e);
                                 }
                                 ErrorPolicy::Retry(max)
@@ -795,10 +823,43 @@ impl CrawlEngine {
             }
         }
 
-        for (_, scheduler) in &spider_entries {
-            scheduler.flush().await?;
+        Ok(())
         }
-        store.flush().await?;
+        .await;
+
+        if run_result.is_err() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            for (_, admitted) in task_context.drain() {
+                admitted.admission.finish();
+            }
+        }
+
+        let mut teardown_error = None;
+        for (_, scheduler) in &spider_entries {
+            if let Err(e) = scheduler.flush().await {
+                tracing::error!(
+                    target: target::CRAWL,
+                    event = event::CRAWL_ABORT,
+                    error = %e,
+                    "crawl.scheduler_flush_failed"
+                );
+                if teardown_error.is_none() {
+                    teardown_error = Some(e);
+                }
+            }
+        }
+        if let Err(e) = store.flush().await {
+            tracing::error!(
+                target: target::CRAWL,
+                event = event::CRAWL_ABORT,
+                error = %e,
+                "crawl.store_flush_failed"
+            );
+            if teardown_error.is_none() {
+                teardown_error = Some(e);
+            }
+        }
         if let Some(buffered) = buffered_store {
             let store_stats = buffered.stats();
             for stats in &mut stats_vec {
@@ -806,16 +867,19 @@ impl CrawlEngine {
             }
         }
         let elapsed = start.elapsed();
-
-        for (i, (spider, _)) in spider_entries.iter().enumerate() {
-            stats_vec[i].duration = elapsed;
-            if stats_vec[i].stop_reason.is_none() {
-                stats_vec[i].stop_reason = if stats_vec[i].interrupted {
-                    Some(crate::stats::StopReason::Interrupted)
-                } else {
-                    Some(crate::stats::StopReason::FrontierExhausted)
-                };
+        for stats in &mut stats_vec {
+            stats.duration = elapsed;
+            if stats.stop_reason.is_none() {
+                if stats.interrupted {
+                    stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+                } else if run_result.is_ok() {
+                    stats.stop_reason = Some(crate::stats::StopReason::FrontierExhausted);
+                }
             }
+        }
+
+        for &i in &opened_spiders {
+            let spider = &spider_entries[i].0;
             if let Err(e) = spider.close(&stats_vec[i]).await {
                 tracing::error!(
                     target: target::CRAWL,
@@ -826,6 +890,20 @@ impl CrawlEngine {
                     "spider.close_failed"
                 );
             }
+        }
+
+        if let Err(e) = run_result {
+            return Err(e);
+        }
+        if let Some(e) = teardown_error {
+            return Err(e);
+        }
+
+        if let Some(config) = &stats_checkpoint {
+            crate::stats_checkpoint::write_stats_checkpoints(config, stats_vec.clone()).await?;
+        }
+
+        for (i, (spider, _)) in spider_entries.iter().enumerate() {
             let rps = if elapsed.as_secs_f64() > 0.0 {
                 stats_vec[i].pages_crawled as f64 / elapsed.as_secs_f64()
             } else {
@@ -873,10 +951,6 @@ impl CrawlEngine {
                     report,
                 })
                 .await?;
-        }
-
-        if let Some(config) = &stats_checkpoint {
-            crate::stats_checkpoint::write_stats_checkpoints(config, stats_vec.clone()).await?;
         }
 
         Ok(stats_vec)
