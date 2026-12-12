@@ -830,7 +830,7 @@ impl CrawlEngine {
         if run_result.is_err() {
             join_set.abort_all();
             while join_set.join_next().await.is_some() {}
-            for (_, admitted) in task_context.drain() {
+            for (_, (_, admitted)) in task_context.drain() {
                 admitted.admission.finish();
             }
         }
@@ -892,9 +892,7 @@ impl CrawlEngine {
             }
         }
 
-        if let Err(e) = run_result {
-            return Err(e);
-        }
+        run_result?;
         if let Some(e) = teardown_error {
             return Err(e);
         }
