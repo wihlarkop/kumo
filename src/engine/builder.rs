@@ -157,6 +157,9 @@ impl CrawlEngine {
     }
 
     /// Use a custom frontier (e.g. `FileFrontier`) instead of the default in-memory frontier.
+    ///
+    /// [`run_all`](CrawlEngine::run_all) requires its per-spider in-memory frontiers and
+    /// returns an unsupported-configuration error when this option is set.
     pub fn frontier(mut self, f: impl Frontier + 'static) -> Self {
         self.frontier = Some(Arc::new(f));
         self
@@ -432,7 +435,8 @@ impl CrawlEngine {
     }
 
     /// Register a spider for multi-spider execution via [`run_all`](Self::run_all).
-    /// Each registered spider gets its own URL frontier.
+    /// Each registered spider gets its own in-memory URL frontier. A custom frontier
+    /// configured with [`frontier`](Self::frontier) is rejected before startup.
     pub fn add_spider<S: Spider + 'static>(mut self, spider: S) -> Self {
         self.spiders.push(Arc::new(SpiderErased(spider)));
         self

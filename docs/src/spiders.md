@@ -264,3 +264,5 @@ CrawlEngine::builder()
 
 Each spider's `parse()` is called only for URLs in its own frontier. Items from all spiders flow to the same store.
 
+`run_all()` uses an in-memory frontier for each spider. If `frontier(...)` is configured, a nonempty multi-spider run returns an unsupported-configuration error before opening spiders or starting the crawl; with no registered spiders, it returns an empty stats vector. If opening or crawling fails, `run_all()` aborts and joins outstanding workers, attempts every scheduler flush and the shared store flush independently, then closes every spider whose `open()` succeeded. Flush failures do not skip later flushes or closes, and close failures are logged while later closes still run. A flush or stats-checkpoint failure returns an error before completion notifications are emitted. Dropping the `run_all()` future does not guarantee this asynchronous cleanup completes.
+
