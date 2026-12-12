@@ -12,6 +12,11 @@ This split matters in production crawls:
 
 The default setup works without configuration.
 
+On unreleased `main`, a lease-backed `FileFrontier` or `RedisFrontier` also
+needs a supported output store. A persistent request frontier alone does not
+persist scraped items. See [Lease-backed output pairings](stores.md#lease-backed-output-pairings-unreleased-on-main)
+before selecting one.
+
 ## MemoryFrontier (default)
 
 The default frontier is held in RAM and is lost when the process exits.
@@ -34,17 +39,31 @@ flushed by the engine before shutdown. It preserves request method, headers,
 body, priority, metadata, retry count, delayed retry timing, and dedup state.
 
 ```toml
-kumo = { version = "0.5", features = ["persistence"] }
+kumo = { version = "0.5", features = ["persistence", "sqlite"] }
 ```
 
 ```rust
-use kumo::FileFrontier;
+use kumo::{store::SqliteStore, FileFrontier};
+
+let store = SqliteStore::builder("sqlite://crawl-items.db?mode=rwc")
+    .table("items")
+    .connect()
+    .await?;
 
 CrawlEngine::builder()
     .frontier(FileFrontier::open("frontier")?)
+    .store(store)
     .run(MySpider)
     .await?;
 ```
+
+The example uses a file-backed SQLite database for output that should persist
+across restarts. Startup validation recognizes the concrete `SqliteStore`
+type; it cannot make an in-memory database persistent. On unreleased `main`,
+lease-backed crawls reject the default `StdoutStore`, file stores, cloud stores,
+MySQL, custom stores, and custom lease-enabled frontiers before engine startup.
+The accepted output pairings and their durability limits are described in
+[Stores](stores.md#lease-backed-output-pairings-unreleased-on-main).
 
 Published `kumo 0.5.0` stores pending requests and deduplication state in
 `queue.json` and `seen.json`. Earlier unreleased `main` also stored in-flight
@@ -228,11 +247,16 @@ Requires `features = ["redis-frontier"]`. Distributes the request queue across
 multiple processes via Redis.
 
 ```toml
-kumo = { version = "0.5", features = ["redis-frontier"] }
+kumo = { version = "0.5", features = ["redis-frontier", "postgres"] }
 ```
 
 ```rust
-use kumo::RedisFrontier;
+use kumo::{RedisFrontier, store::PostgresStore};
+
+let store = PostgresStore::builder("postgres://user:pass@localhost/mydb")
+    .table("items")
+    .connect()
+    .await?;
 
 let frontier = RedisFrontier::new(
     "redis://127.0.0.1:6379",
@@ -242,6 +266,7 @@ let frontier = RedisFrontier::new(
 
 CrawlEngine::builder()
     .frontier(frontier)
+    .store(store)
     .run(MySpider)
     .await?;
 ```

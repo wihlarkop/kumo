@@ -302,6 +302,8 @@ impl CrawlEngine {
                                     spider: spider.clone(),
                                     spider_index: Some(idx),
                                     store: store.clone(),
+                                    durable_output_started: None,
+                                    flush_request_output: false,
                                     middleware: middleware.clone(),
                                     pipelines: pipelines.clone(),
                                     fetcher: fetcher.clone(),

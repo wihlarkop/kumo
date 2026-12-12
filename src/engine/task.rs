@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::{
     engine::erased::ErasedSpider,
@@ -22,6 +28,8 @@ pub(super) struct TaskContext {
     pub(super) spider: Arc<dyn ErasedSpider>,
     pub(super) spider_index: Option<usize>,
     pub(super) store: Arc<dyn ItemStore>,
+    pub(super) durable_output_started: Option<Arc<AtomicBool>>,
+    pub(super) flush_request_output: bool,
     pub(super) middleware: Arc<Vec<Arc<dyn Middleware>>>,
     pub(super) pipelines: Arc<Vec<Arc<dyn Pipeline>>>,
     pub(super) fetcher: EngineFetcher,
@@ -317,6 +325,10 @@ pub(super) async fn process_request_once(
             #[cfg(feature = "otel")]
             crate::otel::record_item_scraped(ctx.spider.name(), ctx.spider_index, domain);
         } else {
+            if let Some(started) = &ctx.durable_output_started {
+                // Cancellation or panic during the write can leave output unconfirmed.
+                started.store(true, Ordering::Release);
+            }
             ctx.store.store(&current).await?;
         }
         timings.store += phase_start.elapsed();
@@ -346,6 +358,14 @@ pub(super) async fn process_request_once(
                 follows: Vec::new(),
             });
         }
+    }
+
+    // A managed buffer's send only accepts the item into its queue. Wait for
+    // all items from this request to reach the backend before reporting success.
+    if ctx.flush_request_output && item_count > 0 {
+        let started = std::time::Instant::now();
+        ctx.store.flush().await?;
+        timings.store += started.elapsed();
     }
 
     tracing::debug!(

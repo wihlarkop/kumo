@@ -1,6 +1,66 @@
 # Stores
 
-Stores persist scraped items. Set one with `.store()` on the engine builder. All stores implement the `ItemStore` trait.
+Stores receive scraped items. Some write each item immediately; others buffer
+items until `flush()`. Set a store with `.store()` on the engine builder. All
+stores implement the `ItemStore` trait.
+
+## Lease-backed output pairings _(unreleased on `main`)_
+
+`FileFrontier` and `RedisFrontier` keep requests recoverable with leases. A
+request is acknowledged only after its output has crossed the supported store
+completion boundary. The initial supported matrix is:
+
+| Frontier | Output | Mode | Result |
+|---|---|---|---|
+| Default `MemoryFrontier` | Any built-in or custom store | Direct or managed buffer | Supported; request state is not recovered after process exit. |
+| Built-in `FileFrontier` or `RedisFrontier` | Concrete built-in `PostgresStore` or `SqliteStore` | Direct | Supported; the store operation must succeed before the lease is acknowledged. Use file-backed SQLite when output must persist across restarts. |
+| Built-in `FileFrontier` or `RedisFrontier` | Concrete built-in `PostgresStore` or `SqliteStore` | Kumo-managed `.store_buffer()` | Supported; Kumo waits for the output completion barrier before acknowledging each request. Use file-backed SQLite when output must persist across restarts. |
+| Built-in `FileFrontier` or `RedisFrontier` | MySQL, JSON, JSONL, CSV, cloud, stdout, or custom store | Any | Rejected during startup. |
+| Built-in `FileFrontier` or `RedisFrontier` | `.stream()` channel | Stream | Rejected before the background crawl task starts. |
+| Custom lease-enabled `Frontier` | Any store | Any | Rejected initially; Kumo cannot certify the custom lease persistence contract. |
+| Custom pop-only `Frontier` | Any store | Direct or managed buffer | Existing behavior is preserved. |
+
+The check recognizes the concrete built-in store value passed to `.store()`.
+Wrapping or replacing it with a custom `ItemStore` is not recognized as a
+supported pairing. If `.store()` is called more than once, the final setter
+value is the one validated. Configuration errors are returned before the
+engine starts its store worker, opens the spider, builds its fetcher, or seeds
+requests. Constructors called by the application, such as `FileFrontier::open`
+or `SqliteStore::connect`, may have already run.
+
+The pairing check identifies the concrete `SqliteStore` type. An in-memory
+SQLite URL is accepted as that type but does not retain output across process
+exit; choose a file-backed URL for restart persistence.
+
+Use a file-backed SQLite database or configure PostgreSQL, Redis, and their
+storage according to the durability your deployment requires. A successful
+database or frontier response is an acknowledgement under that backend's
+settings. It is not a transaction spanning both systems and is not a universal
+physical crash or power-loss guarantee. In-memory SQLite, volatile server
+settings, and storage that does not survive restart do not provide persistent
+output.
+
+If output is committed but the process stops before the lease acknowledgement
+is confirmed, the request can be recovered and run again. Store and lease
+outcomes can also be unknown after a lost reply. These cases can produce
+duplicate rows; use an application key or idempotent upsert if duplicates are
+not acceptable. Direct output writes each item before its request settles, so
+earlier items from a multi-item request may remain committed if a later write
+fails. A managed SQL batch may contain items from several requests. If that
+batch fails or its commit result is unknown, the affected requests remain
+recoverable and replay may duplicate output. There is no cross-system atomic
+commit or exactly-once guarantee. Item events and store queue/write counters are
+not output commit receipts. A store or completion-barrier error is returned as
+a crawl error; it is not treated as a successful terminal skip. If an output
+write has started, the original lease remains for recovery instead of being
+acknowledged or dead-lettered. If the lease has expired, the engine leaves
+recovery to the frontier backend.
+
+For lease-backed crawls that need recovery, migrate to a concrete PostgreSQL
+or file-backed SQLite store. If output must stay in JSONL, CSV, cloud storage,
+stdout, or a custom store, use the default in-memory frontier and accept that
+the crawl queue is not recovered after process exit. Use `.run()` for durable
+output; `ItemStream` does not acknowledge consumer-side persistence.
 
 ## File Stores (default, no feature flag)
 
@@ -78,11 +138,18 @@ store error on flush or on the next store attempt. Kumo does not currently offer
 a continue/drop policy because continuing after a failed write would need
 durable retry or drop accounting to avoid silent item loss.
 
-Custom stores do not need to change. `store_many()` defaults to calling
-`store()` for each item, while stores that support efficient batch writes can
-override it. Built-in file/stdout stores write batches under one lock, and SQL
-stores write buffered batches with one transaction and one multi-row insert
-statement per flushed batch.
+For non-lease crawls, custom stores do not need to change. `store_many()`
+defaults to calling `store()` for each item, while stores that support efficient
+batch writes can override it. Built-in file/stdout stores write batches under
+one lock, and SQL stores write buffered batches with one transaction and one
+multi-row insert statement per flushed batch.
+
+With a supported lease-backed SQL pairing, queue acceptance alone does not
+complete a request. Kumo waits for a barrier after the request's accepted
+output; the background writer completes the batch write and store flush before
+the lease is acknowledged. This can force partially filled batches to be
+written sooner and reduce batching efficiency. A shared batch may include items
+from other in-flight requests.
 
 Final reports include `report.store`:
 
@@ -91,8 +158,8 @@ Final reports include `report.store`:
 | `buffered` | Whether the bounded store buffer was enabled |
 | `queue_capacity` | Configured maximum queued items |
 | `batch_size` | Configured maximum write batch size |
-| `queued` | Items accepted into the queue |
-| `written` | Items written by the background writer |
+| `queued` | Items accepted into the queue; not a commit acknowledgement |
+| `written` | Items whose `store_many()` call succeeded; not proof of physical durability |
 | `batches` | Non-empty `store_many()` calls |
 | `failed_writes` | Items in batches that returned a store error |
 | `failed_batches` | Non-empty `store_many()` calls that returned a store error |
@@ -127,7 +194,8 @@ let store = PostgresStore::builder("postgres://user:pass@localhost/mydb")
 
 The store creates the table if it does not exist. Each item is inserted as a JSONB row.
 When `store_buffer()` is enabled, each flushed batch is inserted in one
-transaction.
+transaction. PostgreSQL is in the initial supported set for lease-backed
+frontiers. Backend settings still determine what a successful response survives.
 
 ## SQLite
 
@@ -138,7 +206,7 @@ kumo = { version = "0.5", features = ["sqlite"] }
 ```
 
 ```rust
-let store = SqliteStore::builder("sqlite://crawl.db")
+let store = SqliteStore::builder("sqlite://crawl.db?mode=rwc")
     .table("items")
     .connect()
     .await?;
@@ -146,7 +214,9 @@ let store = SqliteStore::builder("sqlite://crawl.db")
 ```
 
 When `store_buffer()` is enabled, each flushed batch is inserted in one
-transaction.
+transaction. SQLite is in the initial supported set for lease-backed frontiers
+when it uses a file-backed database. An in-memory database is not persistent
+output.
 
 ## MySQL
 
@@ -166,7 +236,9 @@ let store = MySqlStore::builder("mysql://user:pass@localhost/mydb")
 ```
 
 When `store_buffer()` is enabled, each flushed batch is inserted in one
-transaction.
+transaction. MySQL remains available with the in-memory or pop-only frontiers,
+but is rejected with lease-backed frontiers until its commit behavior is
+included in the supported matrix.
 
 ## Cloud Storage
 
@@ -174,7 +246,8 @@ Requires `features = ["cloud"]`. For specific providers, also enable `cloud-s3`,
 
 `CloudStore` wraps any [`object_store`](https://docs.rs/object_store) backend — S3, GCS, Azure Blob, local filesystem, or in-memory (`object_store = "^0.13.2"` in published `kumo 0.5.0`; `object_store = "^0.14.2"` on `main`). Because you construct the backend (`LocalFileSystem`, `AmazonS3Builder`, `GoogleCloudStorageBuilder`, `MicrosoftAzureBuilder`) in your own crate and pass it in as `Arc<dyn ObjectStore>`, add a matching direct `object_store` dependency to your `Cargo.toml` (`"0.13"` for published `kumo 0.5.0`, or `"0.14"` when building against `main`).
 
-Items are buffered in memory during the crawl and written as a single object on completion.
+Items are buffered in memory during the crawl and written as a single object on
+completion. `CloudStore` is not in the initial lease-backed pairing set.
 
 ### Supported backends
 
@@ -319,4 +392,9 @@ impl ItemStore for KafkaStore {
     }
 }
 ```
+
+Custom stores remain compatible with the default in-memory and custom pop-only
+frontiers. They are rejected when a frontier opts into durable leases because
+Kumo cannot verify whether a custom store's successful `store()` or `flush()`
+means the output is committed.
 

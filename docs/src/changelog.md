@@ -14,6 +14,15 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 
 ### Unreleased
 
+- Lease-backed crawls now require a supported pairing: built-in `FileFrontier`
+  or `RedisFrontier` with the concrete `PostgresStore` or `SqliteStore`,
+  directly or through Kumo's managed store buffer. Buffered writes wait for a
+  per-request completion barrier before lease acknowledgement. Unsupported
+  stores, custom lease-enabled frontiers, and `.stream()` are rejected for
+  lease-backed crawls; the default in-memory frontier keeps existing store
+  compatibility. This is a backend acknowledgement boundary, not exactly-once
+  delivery or a universal physical durability guarantee. See the
+  [frontier](frontier.md) and [store](stores.md) guides.
 - Managed standard HTTP and per-request proxy clients apply scope, robots,
   and hostname admission at every application hop in both engine modes.
   The terminal URL is used for relative links. The queued URL still drives

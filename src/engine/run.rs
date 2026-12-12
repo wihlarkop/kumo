@@ -1,4 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 
 use tokio::task::JoinSet;
 use tracing::{error, info};
@@ -157,6 +164,7 @@ struct TrackedRequest {
     scheduled: ScheduledRequest,
     admission: InitialAdmission,
     lease_state: LeaseState,
+    durable_output_started: Option<Arc<AtomicBool>>,
 }
 
 impl TrackedRequest {
@@ -170,6 +178,7 @@ impl TrackedRequest {
             scheduled,
             admission,
             lease_state: LeaseState::ConfirmedUnsettled,
+            durable_output_started: None,
         }
     }
 
@@ -181,12 +190,35 @@ impl TrackedRequest {
         std::mem::take(&mut self.admission).finish();
     }
 
+    fn output_started(&self) -> bool {
+        self.durable_output_started
+            .as_ref()
+            .is_some_and(|started| started.load(Ordering::Acquire))
+    }
+
+    fn can_settle(&mut self) -> bool {
+        if self.lease_state != LeaseState::ConfirmedUnsettled {
+            return false;
+        }
+        if self
+            .scheduled
+            .expires_at()
+            .is_some_and(|expiry| expiry <= SystemTime::now())
+        {
+            self.lease_state = LeaseState::Expired;
+            return false;
+        }
+        true
+    }
+
     async fn defer(
         &mut self,
         scheduler: &CrawlScheduler,
         recovery: Recovery,
     ) -> Result<(), KumoError> {
-        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        if !self.can_settle() {
+            return Ok(());
+        }
         scheduler.defer(&self.scheduled, recovery.delay(), recovery.reason());
         self.lease_state = LeaseState::UnknownOutcome;
         self.lease_state = if scheduler.return_deferred(&self.scheduled).await? {
@@ -198,7 +230,9 @@ impl TrackedRequest {
     }
 
     async fn ack(&mut self, scheduler: &CrawlScheduler) -> Result<(), KumoError> {
-        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        if !self.can_settle() {
+            return Ok(());
+        }
         // Transition to `UnknownOutcome` before awaiting so any settlement
         // failure leaves the lease ineligible for blind re-release.
         self.lease_state = LeaseState::UnknownOutcome;
@@ -212,7 +246,9 @@ impl TrackedRequest {
         scheduler: &CrawlScheduler,
         reason: crate::frontier::DeadLetterReason,
     ) -> Result<(), KumoError> {
-        debug_assert_eq!(self.lease_state, LeaseState::ConfirmedUnsettled);
+        if !self.can_settle() {
+            return Ok(());
+        }
         self.lease_state = LeaseState::UnknownOutcome;
         scheduler.dead_letter(&self.scheduled, reason).await?;
         self.lease_state = LeaseState::ConfirmedSettled;
@@ -220,7 +256,7 @@ impl TrackedRequest {
     }
 
     async fn release_if_unsettled(&mut self, scheduler: &CrawlScheduler) -> Result<(), KumoError> {
-        if self.lease_state != LeaseState::ConfirmedUnsettled {
+        if !self.can_settle() {
             return Ok(());
         }
         self.lease_state = LeaseState::UnknownOutcome;
@@ -435,6 +471,8 @@ struct CrawlLoopContext<'a> {
     spider: &'a Arc<dyn ErasedSpider>,
     scheduler: &'a CrawlScheduler,
     store: &'a Arc<dyn ItemStore>,
+    durable_output: bool,
+    flush_request_output: bool,
     middleware: &'a Arc<Vec<Arc<dyn Middleware>>>,
     pipelines: &'a Arc<Vec<Arc<dyn Pipeline>>>,
     concurrency: usize,
@@ -446,10 +484,13 @@ struct CrawlLoopContext<'a> {
 
 impl CrawlEngine {
     /// Consume the engine, run the spider, and return crawl statistics.
+    /// Lease-backed crawls validate their frontier and store before startup.
     pub async fn run<S>(self, spider: S) -> Result<CrawlStats, KumoError>
     where
         S: Spider + 'static,
     {
+        let durable_output = self.validate_durable_pairing(false)?;
+        let flush_request_output = durable_output && self.store_buffer.is_some();
         let start = std::time::Instant::now();
         let budgets = CrawlBudgets {
             max_pages: self.max_pages,
@@ -628,6 +669,8 @@ impl CrawlEngine {
                         spider: &spider,
                         scheduler: &scheduler,
                         store: &store,
+                        durable_output,
+                        flush_request_output,
                         middleware: &middleware,
                         pipelines: &pipelines,
                         concurrency,
@@ -769,6 +812,8 @@ async fn teardown_crawl_loop_on_error(
                             error = %join_err,
                             "crawl.task_panic"
                         );
+                    }
+                    if is_panic && !tracked.output_started() {
                         to_dead_letter.push(tracked);
                     } else {
                         to_release.push(tracked);
@@ -873,6 +918,8 @@ async fn run_crawl_loop_body(
         spider,
         scheduler,
         store,
+        durable_output,
+        flush_request_output,
         middleware,
         pipelines,
         concurrency,
@@ -1004,10 +1051,18 @@ async fn run_crawl_loop_body(
                             .current_request
                             .take()
                             .expect("pre-dispatch request tracked before spawn");
+                        if !tracked.can_settle() {
+                            tracked.finish_admission();
+                            continue 'dispatch;
+                        }
+                        tracked.durable_output_started =
+                            durable_output.then(|| Arc::new(AtomicBool::new(false)));
                         let ctx = TaskContext {
                             spider: spider.clone(),
                             spider_index: None,
                             store: store.clone(),
+                            durable_output_started: tracked.durable_output_started.clone(),
+                            flush_request_output,
                             middleware: middleware.clone(),
                             pipelines: pipelines.clone(),
                             fetcher: fetcher.clone(),
@@ -1140,6 +1195,9 @@ async fn run_crawl_loop_body(
                             for (follow_index, (follow_request, follow_depth)) in
                                 follows.into_iter().enumerate()
                             {
+                                if !state.current_request.as_mut().expect("joined request tracked for follows").can_settle() {
+                                    break;
+                                }
                                 if is_cancelled(stream_cancelled) {
                                     mark_stream_interrupted(&mut shutting_down, stats);
                                     release_request = true;
@@ -1288,11 +1346,15 @@ async fn run_crawl_loop_body(
                             .expect("joined request tracked before polling");
                         let queued = tracked.queued().clone();
                         tracked.finish_admission();
+                        let output_started = tracked.output_started();
+                        let can_settle = tracked.can_settle();
                         debug_assert!(state.current_request.is_none());
                         state.current_request = Some(tracked);
                         let url = queued.request.url();
                         let domain = queued.request.stats_domain();
-                        if e.kind() == crate::error::KumoErrorKind::Hook {
+                        // Store or completion-barrier errors must leave this original
+                        // lease recoverable, even if an earlier item was accepted.
+                        if output_started || e.kind() == crate::error::KumoErrorKind::Hook {
                             return Err(e);
                         }
                         if is_cancelled(stream_cancelled) {
@@ -1304,7 +1366,7 @@ async fn run_crawl_loop_body(
                         let decision = retry_policy.decide(
                             &e,
                             queued.retry_count,
-                            shutting_down || stats.stop_reason.is_some(),
+                            shutting_down || stats.stop_reason.is_some() || !can_settle,
                             || spider.on_error(url, &e),
                         );
                         let retry = match decision {
@@ -1328,6 +1390,10 @@ async fn run_crawl_loop_body(
                             }
                             let current = state.current_request.as_mut()
                                 .expect("joined request tracked for retry");
+                            if !current.can_settle() {
+                                state.current_request = None;
+                                continue;
+                            }
                             // On a failed health check, a forced enqueue may have
                             // partially committed. Do not replay the original lease.
                             current.lease_state = LeaseState::UnknownOutcome;
@@ -1453,7 +1519,14 @@ async fn run_crawl_loop_body(
                             let queued = tracked.queued().clone();
                             tracked.finish_admission();
                             debug_assert!(state.current_request.is_none());
+                            let recover = tracked.output_started() || (durable_output && join_err.is_cancelled());
                             state.current_request = Some(tracked);
+                            if recover {
+                                return Err(KumoError::store(
+                                    "durable crawl request task stopped before settlement",
+                                    join_err,
+                                ));
+                            }
                             if let Some(current) = state.current_request.as_mut() {
                                 current
                                     .dead_letter(

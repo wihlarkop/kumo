@@ -34,12 +34,14 @@ pub struct CrawlEngine {
     pub(super) middleware: Vec<Arc<dyn Middleware>>,
     pub(super) pipelines: Vec<Arc<dyn Pipeline>>,
     pub(super) store: Option<Arc<dyn ItemStore>>,
+    supported_durable_store: bool,
     pub(super) store_buffer: Option<crate::store::StoreBufferConfig>,
     pub(super) respect_robots: bool,
     pub(super) retry_policy: crate::retry::RetryPolicy,
     pub(super) politeness_policy: crate::scheduler::PolitenessPolicy,
     pub(super) fingerprint_policy: crate::scheduler::FingerprintPolicy,
     pub(super) frontier: FrontierOverride,
+    supported_lease_frontier: bool,
     /// Expected unique URL count for Bloom filter sizing (default: 1_000_000).
     pub(super) max_urls: usize,
     pub(super) robots_ttl: Duration,
@@ -78,10 +80,12 @@ impl Default for CrawlEngine {
             concurrency: 8,
             middleware: Vec::new(),
             store: None,
+            supported_durable_store: false,
             store_buffer: None,
             respect_robots: true,
             pipelines: Vec::new(),
             frontier: None,
+            supported_lease_frontier: false,
             retry_policy: crate::retry::RetryPolicy::new(0),
             politeness_policy: crate::scheduler::PolitenessPolicy::default(),
             fingerprint_policy: crate::scheduler::FingerprintPolicy::default(),
@@ -159,15 +163,61 @@ impl CrawlEngine {
     ///
     /// [`run_all`](CrawlEngine::run_all) requires its per-spider in-memory frontiers and
     /// returns an unsupported-configuration error when this option is set.
+    /// Lease-backed [`run`](Self::run) requires an approved concrete frontier and SQL store.
     pub fn frontier(mut self, f: impl Frontier + 'static) -> Self {
+        self.supported_lease_frontier = false;
+        #[cfg(feature = "persistence")]
+        {
+            self.supported_lease_frontier |= std::any::Any::type_id(&f)
+                == std::any::TypeId::of::<crate::frontier::FileFrontier>();
+        }
+        #[cfg(feature = "redis-frontier")]
+        {
+            self.supported_lease_frontier |= std::any::Any::type_id(&f)
+                == std::any::TypeId::of::<crate::frontier::RedisFrontier>();
+        }
         self.frontier = Some(Arc::new(f));
         self
     }
 
     /// Set the output store. Defaults to `StdoutStore` if not called.
     pub fn store(mut self, store: impl ItemStore + 'static) -> Self {
+        self.supported_durable_store = false;
+        #[cfg(feature = "postgres")]
+        {
+            self.supported_durable_store |= std::any::Any::type_id(&store)
+                == std::any::TypeId::of::<crate::store::PostgresStore>();
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            self.supported_durable_store |= std::any::Any::type_id(&store)
+                == std::any::TypeId::of::<crate::store::SqliteStore>();
+        }
         self.store = Some(Arc::new(store));
         self
+    }
+
+    pub(super) fn validate_durable_pairing(&self, streaming: bool) -> Result<bool, KumoError> {
+        if !self
+            .frontier
+            .as_ref()
+            .is_some_and(|frontier| frontier.supports_leases())
+        {
+            return Ok(false);
+        }
+        let reason = if streaming {
+            "ItemStream cannot commit durable output. Use run() with a concrete PostgresStore or SqliteStore and a built-in FileFrontier or RedisFrontier, or use a non-lease frontier with stream()."
+        } else if !self.supported_lease_frontier {
+            "This lease-enabled frontier is unsupported. Use the built-in FileFrontier or RedisFrontier, or a non-lease frontier."
+        } else if !self.supported_durable_store {
+            "A lease-backed crawl requires a concrete PostgresStore or SqliteStore. Enable the corresponding feature and configure .store(...), or use a non-lease frontier."
+        } else {
+            return Ok(true);
+        };
+        Err(KumoError::store(
+            "unsupported durable crawl configuration",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
+        ))
     }
 
     /// Enable a bounded asynchronous store buffer.

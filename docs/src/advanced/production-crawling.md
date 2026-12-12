@@ -11,17 +11,27 @@ repeatable audit trail.
 
 ## Baseline Configuration
 
-`FileFrontier` requires `features = ["persistence"]`.
+The runnable [`production_crawler.rs`](../examples.md) example has two modes.
+With `persistence` enabled and `sqlite` disabled, it uses `MemoryFrontier` with
+JSONL output. Its resumable mode requires
+`features = ["persistence", "sqlite"]` and pairs `FileFrontier` with a
+file-backed `SqliteStore`. Do not pair a lease-backed frontier with JSONL. The
+lease-backed store restrictions and recovery limits below describe unreleased
+`main`.
 
 > **Note:** `stats_checkpoint(...)` and `store_buffer(...)` in the snippet below are available on `main` (unreleased) and are not yet part of published `kumo 0.5.0` on crates.io.
 
 ```rust
 use std::time::Duration;
 
-use kumo::FileFrontier;
+use kumo::{FileFrontier, store::SqliteStore};
 use kumo::prelude::*;
 
 let frontier = FileFrontier::open("production-frontier")?.flush_every(25);
+let store = SqliteStore::builder("sqlite://production-quotes.db?mode=rwc")
+    .table("items")
+    .connect()
+    .await?;
 let recovered = frontier.state().await;
 tracing::info!(
     queued = recovered.queued,
@@ -55,7 +65,7 @@ let result = CrawlEngine::builder()
     .frontier(frontier)
     .metrics_interval(Duration::from_secs(30))
     .stats_checkpoint("crawl-report.checkpoint.json")
-    .store(JsonlStore::new("items.jsonl")?)
+    .store(store)
     .store_buffer(1_000, 100)
     .run(MySpider)
     .await;
@@ -73,12 +83,12 @@ std::fs::write("crawl-report.json", report.to_json_string_pretty())
     .map_err(|e| KumoError::store("write crawl report", e))?;
 ```
 
-This is the same pattern used by the
-[`production_crawler.rs`](../examples.md)
-example: HTTP first, robots enabled, per-domain politeness, retry timing handled
-by the scheduler, a persistent frontier, JSONL output, a bounded store buffer,
-and a final `CrawlReport` after a successful run. A failed run returns its error
-instead; it does not provide the final `CrawlStats` needed to build a report.
+This is the resumable mode of the
+[`production_crawler.rs`](../examples.md) example: HTTP first, robots enabled,
+per-domain politeness, retry timing handled by the scheduler, a persistent
+frontier and SQL output, a bounded store buffer, and a final `CrawlReport`
+after a successful run. A failed run returns its error instead; it does not
+provide the final `CrawlStats` needed to build a report.
 
 ## Scope The Spider
 
@@ -168,15 +178,34 @@ workers are not held idle during retry backoff.
 
 ## Pick Durable Output
 
-`JsonlStore` is a good default for production jobs because every accepted item
-is appended as one JSON object per line. For slow stores, enable
-`store_buffer(queue_capacity, batch_size)` so request tasks see bounded
-backpressure instead of unbounded memory growth.
+For lease-backed recovery, use the concrete built-in `PostgresStore` or
+`SqliteStore` with `FileFrontier` or `RedisFrontier`. SQLite must use a
+file-backed database if output needs to survive process exit. The managed
+`store_buffer(queue_capacity, batch_size)` is supported with these stores, but
+Kumo waits for a per-request completion barrier before acknowledging each
+lease. The barrier can flush a partially filled batch sooner and reduce
+batching efficiency. Other stores, custom lease-enabled frontiers, and
+`ItemStream` are rejected for lease-backed crawls before the engine starts.
+
+Use JSONL for a simple output file when request recovery is not required. To
+keep JSONL, use the example's default `MemoryFrontier` mode and accept that
+queued requests are not recovered after process exit.
 
 Database stores are useful when the crawl output must land directly in a
 database, but they can become the limiting stage. When reports show high
 `store.queue_full_waits`, `store.queue_wait`, or backend write latency, reduce
 crawl concurrency, increase batch size, or write JSONL and bulk-load later.
+
+The store and frontier do not share a transaction. If the database commits an
+item but the process stops before the lease acknowledgement is confirmed, that
+request can be recovered and run again, producing a duplicate row. Direct SQL
+writes can also leave earlier items from a request committed if a later item
+fails. A buffered batch may contain items for multiple requests; if its write,
+flush, or commit result is unconfirmed, those requests remain eligible for
+recovery and replay may duplicate output. Use idempotent writes when duplicates
+are not acceptable. Backend acknowledgements depend on PostgreSQL, SQLite,
+Redis, and filesystem settings and do not promise universal power-loss
+durability. Crawl events and store queue/write counters are not commit receipts.
 
 ## Keep Reports And State
 
