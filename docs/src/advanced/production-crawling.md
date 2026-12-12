@@ -12,11 +12,12 @@ repeatable audit trail.
 ## Baseline Configuration
 
 The runnable [`production_crawler.rs`](../examples.md) example has two modes.
-Without optional features it uses `MemoryFrontier` with JSONL output. Its
-resumable mode requires `features = ["persistence", "sqlite"]` and pairs
-`FileFrontier` with a file-backed `SqliteStore`. Do not pair a lease-backed
-frontier with JSONL. The lease-backed store restrictions and recovery limits
-below describe unreleased `main`.
+With `persistence` enabled and `sqlite` disabled, it uses `MemoryFrontier` with
+JSONL output. Its resumable mode requires
+`features = ["persistence", "sqlite"]` and pairs `FileFrontier` with a
+file-backed `SqliteStore`. Do not pair a lease-backed frontier with JSONL. The
+lease-backed store restrictions and recovery limits below describe unreleased
+`main`.
 
 > **Note:** `stats_checkpoint(...)` and `store_buffer(...)` in the snippet below are available on `main` (unreleased) and are not yet part of published `kumo 0.5.0` on crates.io.
 
