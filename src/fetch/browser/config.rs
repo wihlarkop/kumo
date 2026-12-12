@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
+#[derive(Clone)]
 pub(super) enum WaitStrategy {
     Navigation,
     Selector(String),
@@ -61,7 +62,10 @@ impl BrowserConfig {
         self
     }
 
-    /// Hard timeout for the entire page load + wait cycle (default: 30s).
+    /// Page-work deadline for browser launch and each complete page lifecycle
+    /// after a tab slot is acquired, including tab creation, setup, navigation,
+    /// waiting, and reading content (default: 30s). Waiting for a tab slot is
+    /// excluded; bounded cleanup may extend the return time.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
         self

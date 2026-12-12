@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use chromiumoxide::browser::{Browser, BrowserConfig as CdpBrowserConfig};
 use tokio::sync::Semaphore;
 use tokio_stream::StreamExt;
 
-use super::{BrowserConfig, BrowserFetcher};
+use super::{BrowserConfig, BrowserFetcher, fetcher::BrowserSession};
 use crate::error::KumoError;
 
 impl BrowserFetcher {
@@ -51,8 +51,12 @@ impl BrowserFetcher {
         });
 
         Ok(Self {
-            browser: Arc::new(browser),
-            _handler: handler_task,
+            session: Arc::new(BrowserSession {
+                browser: tokio::sync::Mutex::new(Some(browser)),
+                handler: tokio::sync::Mutex::new(Some(handler_task)),
+                closed: AtomicBool::new(false),
+                shutdown_started: AtomicBool::new(false),
+            }),
             config,
             tab_semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
         })

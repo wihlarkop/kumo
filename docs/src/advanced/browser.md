@@ -83,6 +83,24 @@ BrowserConfig::headed()
     .wait_for_selector(".content")   // wait for element before reading page
 ```
 
+`BrowserConfig::timeout(...)` keeps its configured value for Chromium launch and
+also sets the page-work deadline after a tab slot is acquired: tab creation,
+browser setup, navigation, the selected wait, and content retrieval. Time spent
+waiting for a tab slot is excluded. If cancellation or the page deadline arrives
+while Chromium is creating a tab, Kumo waits up to two seconds for that creation
+to settle so it can close a late tab. If the outcome remains unknown, or a tab
+cannot be closed within the same bounded cleanup interval, Kumo stops admitting
+new browser tabs and attempts a bounded browser shutdown. Cleanup time can extend
+the return time beyond the page-work timeout. Chromium process exit and final OS
+resource cleanup remain dependent on chromiumoxide and the platform. An
+acknowledged `Page::close()` command is not independent confirmation that the
+target has been destroyed or that Chromium has exited.
+
+Successful browser responses retain their existing opaque contract: the response
+uses the requested URL, synthetic status `200`, empty headers, and rendered HTML.
+If content retrieval succeeds but tab close fails, Kumo still returns that
+response while closing admission to further browser tabs.
+
 ## Performance Considerations
 
 The browser fetcher is significantly slower than HTTP fetching:
