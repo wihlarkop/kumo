@@ -632,9 +632,9 @@ jobs:
           cache-dependency-glob: docs/uv.lock
 
       - name: Install docs dependencies
-        run: uv sync
+        run: uv sync --locked
         working-directory: docs
 
       - name: Build docs strictly
-        run: uv run mkdocs build --strict
+        run: uv run --locked mkdocs build --strict
         working-directory: docs
