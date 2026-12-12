@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     engine::erased::ErasedSpider,
@@ -19,6 +16,7 @@ use crate::{
 };
 
 use super::setup::EngineFetcher;
+use super::stream::StreamCancellation;
 
 pub(super) struct TaskContext {
     pub(super) spider: Arc<dyn ErasedSpider>,
@@ -30,11 +28,14 @@ pub(super) struct TaskContext {
     pub(super) managed_admission: Option<ManagedAdmission>,
     pub(super) lease_expiry: Option<std::time::SystemTime>,
     pub(super) observer: CrawlObserver,
-    pub(super) stream_cancelled: Option<Arc<AtomicBool>>,
+    pub(super) stream_cancelled: Option<Arc<StreamCancellation>>,
+    pub(super) stream_sender: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
 }
 
+#[derive(Default)]
 pub(super) struct RequestTaskOutput {
     pub(super) item_count: u64,
+    pub(super) cancelled: bool,
     pub(super) bytes_downloaded: u64,
     pub(super) timings: CrawlTimingStats,
     pub(super) fetch_stats: crate::fetch::FetchStatsSnapshot,
@@ -42,14 +43,20 @@ pub(super) struct RequestTaskOutput {
 }
 
 pub(super) enum RequestTaskFailure {
-    Error(KumoError),
+    Error {
+        error: KumoError,
+        retry_hint: Option<(usize, Duration)>,
+    },
     Skipped(RequestSkipReason),
     Deferred(Recovery),
 }
 
 impl From<KumoError> for RequestTaskFailure {
     fn from(error: KumoError) -> Self {
-        Self::Error(error)
+        Self::Error {
+            error,
+            retry_hint: None,
+        }
     }
 }
 
@@ -63,6 +70,12 @@ pub(super) async fn process_request_once(
     let started_at = std::time::Instant::now();
     let mut timings = CrawlTimingStats::default();
     let observer_enabled = ctx.observer.is_enabled();
+    if is_cancelled(&ctx.stream_cancelled) {
+        return Ok(RequestTaskOutput {
+            cancelled: true,
+            ..RequestTaskOutput::default()
+        });
+    }
 
     ctx.observer
         .notify_with(|| CrawlEvent::RequestStarted {
@@ -82,12 +95,22 @@ pub(super) async fn process_request_once(
     }
     let phase_start = std::time::Instant::now();
     for mw in ctx.middleware.iter() {
+        if is_cancelled(&ctx.stream_cancelled) {
+            break;
+        }
         mw.before_request(&mut request).await?;
         if managed {
             request.set_managed_identity(url);
         }
     }
     timings.middleware_request += phase_start.elapsed();
+    if is_cancelled(&ctx.stream_cancelled) {
+        return Ok(RequestTaskOutput {
+            cancelled: true,
+            timings,
+            ..RequestTaskOutput::default()
+        });
+    }
 
     let phase_start = std::time::Instant::now();
     let result = match &ctx.fetcher {
@@ -152,9 +175,20 @@ pub(super) async fn process_request_once(
     let bytes_downloaded = response.bytes().len() as u64;
 
     let phase_start = std::time::Instant::now();
-    for mw in ctx.middleware.iter() {
-        mw.after_response_with_request(&request, &mut response)
-            .await?;
+    request.enable_retry_hint();
+    for (index, mw) in ctx.middleware.iter().enumerate() {
+        if let Err(error) = mw
+            .after_response_with_request(&request, &mut response)
+            .await
+        {
+            return Err(RequestTaskFailure::Error {
+                error,
+                retry_hint: request.take_retry_hint().map(|hint| (index, hint)),
+            });
+        }
+        // Only the middleware that produces the current failure supplies its
+        // attempt-local hint.
+        let _ = request.take_retry_hint();
     }
     timings.middleware_response += phase_start.elapsed();
 
@@ -162,17 +196,39 @@ pub(super) async fn process_request_once(
     let output = ctx.spider.parse_erased(&response).await?;
     timings.parse += phase_start.elapsed();
 
+    let item_total = output.items.len();
+    let follow_total = output.follow.len();
     let mut item_count = 0u64;
-    'items: for item in output.items {
+    'items: for (item_index, item) in output.items.into_iter().enumerate() {
         if is_cancelled(&ctx.stream_cancelled) {
-            break 'items;
+            return Ok(RequestTaskOutput {
+                item_count,
+                cancelled: true,
+                bytes_downloaded,
+                timings,
+                fetch_stats,
+                follows: Vec::new(),
+            });
         }
 
         let mut current = item;
         let phase_start = std::time::Instant::now();
         for pipeline in ctx.pipelines.iter() {
-            match pipeline.process(current).await {
-                Ok(Some(v)) => current = v,
+            let result = pipeline.process(current).await;
+            match result {
+                Ok(Some(v)) => {
+                    if is_cancelled(&ctx.stream_cancelled) {
+                        return Ok(RequestTaskOutput {
+                            item_count,
+                            cancelled: true,
+                            bytes_downloaded,
+                            timings,
+                            fetch_stats,
+                            follows: Vec::new(),
+                        });
+                    }
+                    current = v;
+                }
                 Ok(None) => {
                     timings.pipeline += phase_start.elapsed();
                     #[cfg(feature = "otel")]
@@ -241,7 +297,28 @@ pub(super) async fn process_request_once(
         }
         timings.pipeline += phase_start.elapsed();
         let phase_start = std::time::Instant::now();
-        ctx.store.store(&current).await?;
+        if let Some(sender) = &ctx.stream_sender {
+            if sender.send(current).await.is_err() {
+                if let Some(cancelled) = &ctx.stream_cancelled {
+                    cancelled.cancel();
+                }
+                return Ok(RequestTaskOutput {
+                    item_count,
+                    cancelled: true,
+                    bytes_downloaded,
+                    timings,
+                    fetch_stats,
+                    follows: Vec::new(),
+                });
+            }
+            if let Some(cancelled) = &ctx.stream_cancelled {
+                cancelled.record_delivery();
+            }
+            #[cfg(feature = "otel")]
+            crate::otel::record_item_scraped(ctx.spider.name(), ctx.spider_index, domain);
+        } else {
+            ctx.store.store(&current).await?;
+        }
         timings.store += phase_start.elapsed();
         if observer_enabled {
             ctx.observer
@@ -253,18 +330,22 @@ pub(super) async fn process_request_once(
                 })
                 .await?;
         }
-        if is_cancelled(&ctx.stream_cancelled) {
+        item_count += 1;
+        #[cfg(feature = "otel")]
+        if ctx.stream_sender.is_none() {
+            crate::otel::record_item_scraped(ctx.spider.name(), ctx.spider_index, domain);
+        }
+        if is_cancelled(&ctx.stream_cancelled) && (item_index + 1 < item_total || follow_total > 0)
+        {
             return Ok(RequestTaskOutput {
                 item_count,
+                cancelled: true,
                 bytes_downloaded,
                 timings,
                 fetch_stats,
                 follows: Vec::new(),
             });
         }
-        item_count += 1;
-        #[cfg(feature = "otel")]
-        crate::otel::record_item_scraped(ctx.spider.name(), ctx.spider_index, domain);
     }
 
     tracing::debug!(
@@ -279,6 +360,16 @@ pub(super) async fn process_request_once(
         "request.ok"
     );
 
+    if is_cancelled(&ctx.stream_cancelled) && follow_total > 0 {
+        return Ok(RequestTaskOutput {
+            item_count,
+            cancelled: true,
+            bytes_downloaded,
+            timings,
+            fetch_stats,
+            follows: Vec::new(),
+        });
+    }
     let follows = output.follow.into_iter().map(|r| (r, depth + 1)).collect();
     let elapsed = started_at.elapsed();
 
@@ -302,6 +393,7 @@ pub(super) async fn process_request_once(
 
     Ok(RequestTaskOutput {
         item_count,
+        cancelled: false,
         bytes_downloaded,
         timings,
         fetch_stats,
@@ -453,10 +545,8 @@ fn host_is_allowed(url: Option<&url::Url>, allowed: &[&str]) -> bool {
         .any(|allowed_host| host_matches_allowed(candidate, allowed_host.as_ref()))
 }
 
-pub(super) fn is_cancelled(cancelled: &Option<Arc<AtomicBool>>) -> bool {
-    cancelled
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+pub(super) fn is_cancelled(cancelled: &Option<Arc<StreamCancellation>>) -> bool {
+    cancelled.as_ref().is_some_and(|flag| flag.is_cancelled())
 }
 
 #[cfg(test)]
