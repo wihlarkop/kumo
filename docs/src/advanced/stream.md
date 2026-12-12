@@ -36,9 +36,19 @@ Use a smaller buffer when the consumer is slow (e.g. writing to a remote API). U
 
 ## Stopping Early
 
-Dropping the stream stops the crawl gracefully. Any request already in flight is
-allowed to finish, then the background crawl stops when it next tries to send an
-item to the closed stream:
+Dropping the stream signals cancellation immediately. The engine stops
+scheduling new requests, lets in-flight work finish, and drains it before
+returning. A custom fetcher or hook already in progress cannot be interrupted.
+Breaking out of a consumer loop does not necessarily drop a stream variable that
+remains in scope, so drop it explicitly when stopping early:
+
+Stream counts and `ItemScraped` events describe items accepted by the bounded
+channel; they do not mean the consumer processed them or committed them
+downstream. Cancellation can release an incomplete request lease for replay, so
+already delivered items may appear again if crawling resumes.
+
+Fatal background crawl errors are logged. The stream then ends with `None`; it
+does not yield an error item.
 
 ```rust
 let mut stream = CrawlEngine::builder()
@@ -50,9 +60,10 @@ while let Some(item) = stream.next().await {
     process(item).await;
     count += 1;
     if count >= 1000 {
-        break;  // drop stream here — crawl stops
+        break;
     }
 }
+drop(stream);  // signal cancellation now
 ```
 
 ## Combining with Middleware and Pipelines
@@ -71,7 +82,7 @@ CrawlEngine::builder()
 ```
 
 !!! note
-    `.store()` is ignored when using `.stream()` — items go to the stream, not the store.
+    `.store()` and `.store_buffer()` are ignored when using `.stream()` — the bounded stream channel is the only item queue.
 
 ## When to Use Stream vs Store
 

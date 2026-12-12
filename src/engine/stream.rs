@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -14,27 +14,46 @@ use crate::{
 
 use super::builder::CrawlEngine;
 
-pub(super) struct ChannelStore {
-    tx: tokio::sync::mpsc::Sender<serde_json::Value>,
-    cancelled: Arc<AtomicBool>,
+pub(super) struct StreamCancellation {
+    tx: tokio::sync::watch::Sender<bool>,
+    delivered_items: AtomicUsize,
 }
 
-impl ChannelStore {
-    pub(super) fn new(
-        tx: tokio::sync::mpsc::Sender<serde_json::Value>,
-        cancelled: Arc<AtomicBool>,
-    ) -> Self {
-        Self { tx, cancelled }
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::store::ItemStore for ChannelStore {
-    async fn store(&self, item: &serde_json::Value) -> Result<(), KumoError> {
-        if self.tx.send(item.clone()).await.is_err() {
-            self.cancelled.store(true, Ordering::Relaxed);
+impl StreamCancellation {
+    pub(super) fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            tx,
+            delivered_items: AtomicUsize::new(0),
         }
-        Ok(())
+    }
+
+    pub(super) fn cancel(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub(super) async fn cancelled(&self) {
+        let mut receiver = self.tx.subscribe();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn record_delivery(&self) {
+        self.delivered_items.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn delivered_items(&self) -> u64 {
+        self.delivered_items.load(Ordering::Relaxed) as u64
     }
 }
 
@@ -64,9 +83,14 @@ impl CrawlEngine {
     {
         let buffer = self.stream_buffer;
         let (tx, rx) = tokio::sync::mpsc::channel(buffer);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let mut engine = self.store(ChannelStore::new(tx, cancelled.clone()));
-        engine.stream_cancelled = Some(cancelled);
+        let cancelled = Arc::new(StreamCancellation::new());
+        let mut engine = self;
+        // The stream channel is the sole item queue; a BufferedStore would
+        // otherwise hide whether an item was actually handed to the consumer.
+        engine.store = None;
+        engine.store_buffer = None;
+        engine.stream_sender = Some(tx);
+        engine.stream_cancelled = Some(cancelled.clone());
         tokio::spawn(async move {
             if let Err(e) = engine.run(spider).await {
                 tracing::error!(
@@ -78,7 +102,7 @@ impl CrawlEngine {
                 );
             }
         });
-        Ok(ItemStream::new(rx))
+        Ok(ItemStream::new(rx, cancelled))
     }
 }
 
@@ -87,17 +111,28 @@ impl CrawlEngine {
 /// Implements [`tokio_stream::Stream`]`<Item = serde_json::Value>`.
 /// Use [`tokio_stream::StreamExt::next`] to consume items one by one.
 ///
-/// Dropping this stream closes the channel, which causes the background
-/// crawl engine to stop gracefully on its next attempted send.
+/// Dropping this stream immediately signals cancellation. In-flight requests
+/// are allowed to finish, then the engine drains them and stops scheduling.
 pub struct ItemStream {
     inner: tokio_stream::wrappers::ReceiverStream<serde_json::Value>,
+    cancelled: Arc<StreamCancellation>,
 }
 
 impl ItemStream {
-    pub(super) fn new(rx: tokio::sync::mpsc::Receiver<serde_json::Value>) -> Self {
+    pub(super) fn new(
+        rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+        cancelled: Arc<StreamCancellation>,
+    ) -> Self {
         Self {
             inner: tokio_stream::wrappers::ReceiverStream::new(rx),
+            cancelled,
         }
+    }
+}
+
+impl Drop for ItemStream {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
     }
 }
 

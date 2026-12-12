@@ -4,13 +4,14 @@ use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::{
-    error::{ErrorPolicy, KumoError},
+    error::KumoError,
     fetch::redirect::Recovery,
     frontier::{Frontier, memory::MemoryFrontier},
     logging::{event, target},
-    middleware::Middleware,
+    middleware::{Middleware, retry_delay_for_attempt},
     pipeline::Pipeline,
     request::{CrawlRequest, FrontierRequest},
+    retry::RetryDecision,
     scheduler::{
         AdmittedRequest, CrawlScheduler, InitialAdmission, ScheduledRequest, SchedulerPoll,
     },
@@ -245,10 +246,37 @@ impl CrawlLoopState {
     }
 }
 
+fn mark_stream_interrupted(shutting_down: &mut bool, stats: &mut CrawlStats) {
+    *shutting_down = true;
+    stats.interrupted = true;
+    stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+}
+
+async fn release_current_request(
+    state: &mut CrawlLoopState,
+    scheduler: &CrawlScheduler,
+) -> Result<(), KumoError> {
+    if let Some(tracked) = state.current_request.as_mut() {
+        tracked.finish_admission();
+        tracked.release_if_unsettled(scheduler).await?;
+    }
+    state.current_request = None;
+    Ok(())
+}
+
+async fn wait_for_stream_cancellation(cancelled: &Option<Arc<super::stream::StreamCancellation>>) {
+    if let Some(cancelled) = cancelled {
+        cancelled.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn seed_crawl(
     spider: &Arc<dyn ErasedSpider>,
     scheduler: &CrawlScheduler,
     observer: &crate::hooks::CrawlObserver,
+    stream_cancelled: &Option<Arc<super::stream::StreamCancellation>>,
     stats: &mut CrawlStats,
 ) -> Result<(), KumoError> {
     let start_urls = spider.start_urls();
@@ -259,6 +287,9 @@ async fn seed_crawl(
             start_urls: start_urls.len(),
         })
         .await?;
+    if is_cancelled(stream_cancelled) {
+        return Ok(());
+    }
     info!(
         target: target::CRAWL,
         event = event::CRAWL_START,
@@ -267,6 +298,9 @@ async fn seed_crawl(
         "crawl.start"
     );
     for url in start_urls {
+        if is_cancelled(stream_cancelled) {
+            break;
+        }
         let request = CrawlRequest::get(url.clone());
         let domain = request.stats_domain().to_string();
         if let Some(reason) = skip_reason(&request, 0, spider.as_ref()) {
@@ -288,6 +322,9 @@ async fn seed_crawl(
                 reason,
             );
             continue;
+        }
+        if is_cancelled(stream_cancelled) {
+            break;
         }
         let pushed = scheduler.push_request(request, 0).await;
         scheduler.check_health().await?;
@@ -393,7 +430,8 @@ struct CrawlLoopContext<'a> {
     live_stats_enabled: bool,
     live_stats: &'a Arc<tokio::sync::Mutex<CrawlStats>>,
     observer: &'a crate::hooks::CrawlObserver,
-    stream_cancelled: &'a Option<Arc<std::sync::atomic::AtomicBool>>,
+    stream_cancelled: &'a Option<Arc<super::stream::StreamCancellation>>,
+    stream_sender: &'a Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
     spider: &'a Arc<dyn ErasedSpider>,
     scheduler: &'a CrawlScheduler,
     store: &'a Arc<dyn ItemStore>,
@@ -427,6 +465,7 @@ impl CrawlEngine {
             crate::hooks::HookDispatcher::new(self.hooks, self.hook_error_policy),
         );
         let stream_cancelled = self.stream_cancelled.clone();
+        let stream_sender = self.stream_sender.clone();
         let spider: Arc<dyn ErasedSpider> = Arc::new(SpiderErased(spider));
         let frontier: Arc<dyn Frontier> = self
             .frontier
@@ -509,7 +548,15 @@ impl CrawlEngine {
         let mut metrics_task: Option<PeriodicTask> = None;
         let mut checkpoint_task: Option<PeriodicTask> = None;
 
-        let crawl_result = match seed_crawl(&spider, &scheduler, &observer, &mut stats).await {
+        let crawl_result = match seed_crawl(
+            &spider,
+            &scheduler,
+            &observer,
+            &stream_cancelled,
+            &mut stats,
+        )
+        .await
+        {
             Ok(()) => {
                 // Spawn periodic metrics logger and checkpoint writer if configured.
                 let live_stats = Arc::new(tokio::sync::Mutex::new(CrawlStats::default()));
@@ -577,6 +624,7 @@ impl CrawlEngine {
                         live_stats: &live_stats,
                         observer: &observer,
                         stream_cancelled: &stream_cancelled,
+                        stream_sender: &stream_sender,
                         spider: &spider,
                         scheduler: &scheduler,
                         store: &store,
@@ -598,6 +646,12 @@ impl CrawlEngine {
         // Stop and join periodic writers before final checkpointing or returning,
         // preserving Stage A ordering guarantees on both normal and error exits.
         shutdown_periodic_tasks(&mut metrics_task, &mut checkpoint_task).await;
+
+        if let Some(cancelled) = &stream_cancelled {
+            // Successful channel enqueues remain accepted even if a later
+            // hook fails or cancellation aborts a sibling request task.
+            stats.items_scraped = cancelled.delivered_items();
+        }
 
         let primary_error =
             flush_scheduler_and_store(&scheduler, &store, spider.name(), crawl_result.err()).await;
@@ -815,6 +869,7 @@ async fn run_crawl_loop_body(
         live_stats,
         observer,
         stream_cancelled,
+        stream_sender,
         spider,
         scheduler,
         store,
@@ -845,9 +900,7 @@ async fn run_crawl_loop_body(
 
     loop {
         if is_cancelled(stream_cancelled) {
-            shutting_down = true;
-            stats.interrupted = true;
-            stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+            mark_stream_interrupted(&mut shutting_down, stats);
         }
 
         if !shutting_down && budgets.mark_if_reached(stats, start) {
@@ -858,17 +911,40 @@ async fn run_crawl_loop_body(
 
         if !shutting_down {
             // Fill up to the concurrency limit.
-            while state.join_set.len() < concurrency {
-                match scheduler.poll_ready(fetcher.is_managed()).await? {
+            'dispatch: while state.join_set.len() < concurrency {
+                if is_cancelled(stream_cancelled) {
+                    mark_stream_interrupted(&mut shutting_down, stats);
+                    break 'dispatch;
+                }
+                let poll = scheduler.poll_ready(fetcher.is_managed()).await?;
+                if is_cancelled(stream_cancelled) {
+                    if let SchedulerPoll::Ready(admitted) = poll {
+                        let mut tracked = TrackedRequest::new(*admitted);
+                        tracked.finish_admission();
+                        tracked.release_if_unsettled(scheduler).await?;
+                    }
+                    mark_stream_interrupted(&mut shutting_down, stats);
+                    break 'dispatch;
+                }
+                match poll {
                     SchedulerPoll::Ready(admitted) => {
                         debug_assert!(state.current_request.is_none());
                         let tracked = TrackedRequest::new(*admitted);
                         let queued = tracked.queued().clone();
                         state.current_request = Some(tracked);
                         // Check robots.txt before dispatching.
-                        if let Some(cache) = robots_cache.as_ref()
-                            && !cache.is_request_allowed(client, queued.request()).await
-                        {
+                        let robots_allowed = if let Some(cache) = robots_cache.as_ref() {
+                            let allowed = cache.is_request_allowed(client, queued.request()).await;
+                            if is_cancelled(stream_cancelled) {
+                                mark_stream_interrupted(&mut shutting_down, stats);
+                                release_current_request(state, scheduler).await?;
+                                break 'dispatch;
+                            }
+                            allowed
+                        } else {
+                            true
+                        };
+                        if !robots_allowed {
                             observer
                                 .notify_with(|| crate::events::CrawlEvent::RequestSkipped {
                                     spider: spider.name().to_string(),
@@ -879,6 +955,11 @@ async fn run_crawl_loop_body(
                                     reason: crate::events::RequestSkipReason::RobotsTxt,
                                 })
                                 .await?;
+                            if is_cancelled(stream_cancelled) {
+                                mark_stream_interrupted(&mut shutting_down, stats);
+                                release_current_request(state, scheduler).await?;
+                                break 'dispatch;
+                            }
                             tracing::debug!(
                                 target: target::REQUEST,
                                 event = event::REQUEST_ROBOTS_BLOCKED,
@@ -913,6 +994,12 @@ async fn run_crawl_loop_body(
                                 .await;
                         }
 
+                        if is_cancelled(stream_cancelled) {
+                            mark_stream_interrupted(&mut shutting_down, stats);
+                            release_current_request(state, scheduler).await?;
+                            break 'dispatch;
+                        }
+
                         let mut tracked = state
                             .current_request
                             .take()
@@ -928,6 +1015,7 @@ async fn run_crawl_loop_body(
                             lease_expiry: tracked.scheduled.expires_at(),
                             observer: observer.clone(),
                             stream_cancelled: stream_cancelled.clone(),
+                            stream_sender: stream_sender.clone(),
                         };
 
                         let task_id = state
@@ -958,7 +1046,12 @@ async fn run_crawl_loop_body(
             if shutting_down {
                 break;
             }
-            if scheduler.try_is_empty().await? {
+            let frontier_empty = scheduler.try_is_empty().await?;
+            if is_cancelled(stream_cancelled) {
+                mark_stream_interrupted(&mut shutting_down, stats);
+                continue;
+            }
+            if frontier_empty {
                 break;
             }
             let idle_wait = next_wake.unwrap_or(std::time::Duration::from_millis(10));
@@ -968,6 +1061,10 @@ async fn run_crawl_loop_body(
                     stats.interrupted = true;
                     stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
                     break;
+                }
+                _ = wait_for_stream_cancellation(stream_cancelled),
+                    if stream_cancelled.is_some() => {
+                    mark_stream_interrupted(&mut shutting_down, stats);
                 }
                 _ = scheduler.managed_wake().notified(), if fetcher.is_managed() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
@@ -992,9 +1089,16 @@ async fn run_crawl_loop_body(
                 stats.interrupted = true;
                 stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
             }
+            _ = wait_for_stream_cancellation(stream_cancelled),
+                if stream_cancelled.is_some() && !shutting_down => {
+                mark_stream_interrupted(&mut shutting_down, stats);
+            }
             result = state.join_set.join_next_with_id() => {
                 match result {
                     Some(Ok((task_id, Ok(output)))) => {
+                        let mut release_request = output.cancelled;
+                        let follow_count = output.follows.len();
+                        let follows = output.follows;
                         let mut tracked = state
                             .task_context
                             .remove(&task_id)
@@ -1003,8 +1107,10 @@ async fn run_crawl_loop_body(
                         tracked.finish_admission();
                         debug_assert!(state.current_request.is_none());
                         state.current_request = Some(tracked);
-                        stats.record_completed(queued.request.stats_domain());
-                        stats.pages_crawled += 1;
+                        if !output.cancelled {
+                            stats.record_completed(queued.request.stats_domain());
+                            stats.pages_crawled += 1;
+                        }
                         stats.items_scraped += output.item_count;
                         stats.bytes_downloaded += output.bytes_downloaded;
                         stats.timings += output.timings;
@@ -1015,19 +1121,30 @@ async fn run_crawl_loop_body(
                             None,
                             output.timings.fetch,
                         );
-                        if is_cancelled(stream_cancelled) {
-                            shutting_down = true;
-                            stats.interrupted = true;
-                            stats.stop_reason = Some(crate::stats::StopReason::Interrupted);
+                        if output.cancelled || is_cancelled(stream_cancelled) {
+                            mark_stream_interrupted(&mut shutting_down, stats);
+                            release_request |= !follows.is_empty();
                         }
                         update_live_stats(live_stats_enabled, live_stats, stats, start).await;
+
+                        if is_cancelled(stream_cancelled) {
+                            mark_stream_interrupted(&mut shutting_down, stats);
+                            release_request |= follow_count > 0;
+                        }
 
                         if !shutting_down && budgets.mark_if_reached(stats, start) {
                             shutting_down = true;
                         }
 
                         if !shutting_down {
-                            for (follow_request, follow_depth) in output.follows {
+                            for (follow_index, (follow_request, follow_depth)) in
+                                follows.into_iter().enumerate()
+                            {
+                                if is_cancelled(stream_cancelled) {
+                                    mark_stream_interrupted(&mut shutting_down, stats);
+                                    release_request = true;
+                                    break;
+                                }
                                 if let Some(reason) =
                                     skip_reason(&follow_request, follow_depth, spider.as_ref())
                                 {
@@ -1041,6 +1158,11 @@ async fn run_crawl_loop_body(
                                             reason,
                                         })
                                         .await?;
+                                    if is_cancelled(stream_cancelled) {
+                                        mark_stream_interrupted(&mut shutting_down, stats);
+                                        release_request |= follow_index + 1 < follow_count;
+                                        break;
+                                    }
                                     #[cfg(feature = "otel")]
                                     crate::otel::record_request_skipped(
                                         spider.name(),
@@ -1049,6 +1171,11 @@ async fn run_crawl_loop_body(
                                         reason,
                                     );
                                 } else {
+                                    if is_cancelled(stream_cancelled) {
+                                        mark_stream_interrupted(&mut shutting_down, stats);
+                                        release_request = true;
+                                        break;
+                                    }
                                     let domain = follow_request.stats_domain().to_string();
                                     let event_url = observer
                                         .is_enabled()
@@ -1112,11 +1239,22 @@ async fn run_crawl_loop_body(
                                         start,
                                     )
                                     .await;
+                                    if is_cancelled(stream_cancelled)
+                                        && follow_index + 1 < follow_count
+                                    {
+                                        mark_stream_interrupted(&mut shutting_down, stats);
+                                        release_request = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
                         if let Some(current) = state.current_request.as_mut() {
-                            current.ack(scheduler).await?;
+                            if release_request {
+                                current.release_if_unsettled(scheduler).await?;
+                            } else {
+                                current.ack(scheduler).await?;
+                            }
                         }
                         state.current_request = None;
                     }
@@ -1137,55 +1275,88 @@ async fn run_crawl_loop_body(
                             .expect("joined request tracked before polling");
                         tracked.finish_admission();
                         state.current_request = Some(tracked);
-                        state.current_request.as_mut().expect("joined request tracked").defer(scheduler, recovery).await?;
-                        state.current_request = None;
+                        if is_cancelled(stream_cancelled) {
+                            mark_stream_interrupted(&mut shutting_down, stats);
+                            release_current_request(state, scheduler).await?;
+                        } else {
+                            state.current_request.as_mut().expect("joined request tracked").defer(scheduler, recovery).await?;
+                            state.current_request = None;
+                        }
                     }
-                    Some(Ok((task_id, Err(RequestTaskFailure::Error(e))))) => {
-                        let mut tracked = state
-                            .task_context
-                            .remove(&task_id)
+                    Some(Ok((task_id, Err(RequestTaskFailure::Error { error: e, retry_hint })))) => {
+                        let mut tracked = state.task_context.remove(&task_id)
                             .expect("joined request tracked before polling");
                         let queued = tracked.queued().clone();
                         tracked.finish_admission();
                         debug_assert!(state.current_request.is_none());
                         state.current_request = Some(tracked);
                         let url = queued.request.url();
+                        let domain = queued.request.stats_domain();
                         if e.kind() == crate::error::KumoErrorKind::Hook {
                             return Err(e);
                         }
-                        // Notify all middleware of the permanent failure.
-                        for mw in middleware.iter() {
-                            mw.on_error(url, &e).await;
+                        if is_cancelled(stream_cancelled) {
+                            mark_stream_interrupted(&mut shutting_down, stats);
                         }
-                        let domain = queued.request.stats_domain();
-                        let retry_policy_exhausted = retry_policy.max_attempts > 0
-                            && retry_policy.is_retriable(&e)
-                            && queued.retry_count >= retry_policy.max_attempts;
-                        if !shutting_down
-                            && queued.retry_count < retry_policy.max_attempts
-                            && retry_policy.is_retriable(&e)
-                        {
-                            let retry_delay_hint =
-                                middleware.iter().find_map(|mw| mw.retry_delay(url, &e));
-                            let delay = retry_policy
-                                .delay_for_with_hint(queued.retry_count, retry_delay_hint);
+                        if !shutting_down && budgets.mark_if_reached(stats, start) {
+                            shutting_down = true;
+                        }
+                        let decision = retry_policy.decide(
+                            &e,
+                            queued.retry_count,
+                            shutting_down || stats.stop_reason.is_some(),
+                            || spider.on_error(url, &e),
+                        );
+                        let retry = match decision {
+                            RetryDecision::Automatic => Some((
+                                retry_policy.delay_for_with_hint(
+                                    queued.retry_count,
+                                    retry_delay_for_attempt(middleware, url, &e, retry_hint),
+                                ),
+                                retry_policy.max_attempts,
+                            )),
+                            RetryDecision::Spider { max_attempts } => {
+                                Some((std::time::Duration::ZERO, max_attempts))
+                            }
+                            _ => None,
+                        };
+                        if let Some((delay, max_attempts)) = retry {
+                            if is_cancelled(stream_cancelled) {
+                                mark_stream_interrupted(&mut shutting_down, stats);
+                                release_current_request(state, scheduler).await?;
+                                continue;
+                            }
+                            let current = state.current_request.as_mut()
+                                .expect("joined request tracked for retry");
+                            // On a failed health check, a forced enqueue may have
+                            // partially committed. Do not replay the original lease.
+                            current.lease_state = LeaseState::UnknownOutcome;
+                            scheduler.push_request_force(
+                                FrontierRequest::new(
+                                    queued.request.clone(),
+                                    queued.depth,
+                                    queued.retry_count + 1,
+                                ).scheduled_after(delay),
+                            ).await;
+                            scheduler.check_health().await?;
+                            current.lease_state = LeaseState::ConfirmedUnsettled;
+                            current.ack(scheduler).await?;
+                            state.current_request = None;
                             stats.record_retry(domain);
                             #[cfg(feature = "otel")]
                             crate::otel::record_retry_scheduled(spider.name(), None, domain);
                             update_live_stats(live_stats_enabled, live_stats, stats, start).await;
-                            observer
-                                .notify_with(|| crate::events::CrawlEvent::RequestRetried {
-                                    spider: spider.name().to_string(),
-                                    spider_index: None,
-                                    url: url.to_string(),
-                                    domain: domain.to_string(),
-                                    depth: queued.depth,
-                                    attempt: queued.retry_count + 1,
-                                    max_attempts: retry_policy.max_attempts,
-                                    delay,
-                                    error_kind: e.kind(),
-                                })
-                                .await?;
+                            observer.notify_with(|| crate::events::CrawlEvent::RequestRetried {
+                                spider: spider.name().to_string(),
+                                spider_index: None,
+                                url: url.to_string(),
+                                domain: domain.to_string(),
+                                depth: queued.depth,
+                                attempt: queued.retry_count + 1,
+                                max_attempts,
+                                delay,
+                                error_kind: e.kind(),
+                            }).await?;
                             tracing::info!(
                                 target: target::REQUEST,
                                 event = event::REQUEST_RETRY,
@@ -1194,195 +1365,83 @@ async fn run_crawl_loop_body(
                                 domain = %domain,
                                 depth = queued.depth,
                                 attempt = queued.retry_count + 1,
-                                max_attempts = retry_policy.max_attempts,
+                                max_attempts,
                                 retry_in_ms = delay.as_millis(),
                                 error = %e,
                                 error_kind = e.kind().as_str(),
                                 "request.retry"
                             );
-                            scheduler
-                                .push_request_force(
-                                    FrontierRequest::new(
-                                        queued.request.clone(),
-                                        queued.depth,
-                                        queued.retry_count + 1,
-                                    )
-                                    .scheduled_after(delay),
-                                )
-                                .await;
-                            scheduler.check_health().await?;
-                            if let Some(current) = state.current_request.as_mut() {
-                                current.ack(scheduler).await?;
-                            }
-                            state.current_request = None;
+                            continue;
+                        }
+                        if matches!(decision, RetryDecision::Suppressed) {
+                            release_current_request(state, scheduler).await?;
                             continue;
                         }
 
-                        let mut retry_exhausted_recorded = false;
-                        if retry_policy_exhausted {
+                        let retry_exhausted = matches!(
+                            decision, RetryDecision::Terminal { retry_exhausted: true }
+                        );
+                        for mw in middleware.iter() {
+                            mw.on_error(url, &e).await;
+                        }
+                        if retry_exhausted {
                             stats.record_retry_exhausted(domain);
                             #[cfg(feature = "otel")]
                             crate::otel::record_retry_exhausted(spider.name(), None, domain);
-                            retry_exhausted_recorded = true;
                         }
                         stats.record_error_kind(domain, e.kind());
                         #[cfg(feature = "otel")]
                         crate::otel::record_request_failed(
-                            spider.name(),
-                            None,
-                            domain,
-                            e.kind().as_str(),
+                            spider.name(), None, domain, e.kind().as_str(),
                         );
-                        observer
-                            .notify_with(|| crate::events::CrawlEvent::RequestFailed {
-                                spider: spider.name().to_string(),
-                                spider_index: None,
-                                url: url.to_string(),
-                                domain: domain.to_string(),
-                                depth: queued.depth,
-                                attempt: queued.retry_count,
-                                error_kind: e.kind(),
-                                retry_exhausted: retry_policy_exhausted,
-                            })
-                            .await?;
+                        let notification = observer.notify_with(|| crate::events::CrawlEvent::RequestFailed {
+                            spider: spider.name().to_string(),
+                            spider_index: None,
+                            url: url.to_string(),
+                            domain: domain.to_string(),
+                            depth: queued.depth,
+                            attempt: queued.retry_count,
+                            error_kind: e.kind(),
+                            retry_exhausted,
+                        }).await;
+                        if matches!(decision, RetryDecision::Abort) {
+                            error!(
+                                target: target::CRAWL,
+                                event = event::CRAWL_ABORT,
+                                spider = spider.name(),
+                                url = %url,
+                                error = %e,
+                                "crawl.abort"
+                            );
+                            return Err(e);
+                        }
+                        notification?;
                         update_live_stats(live_stats_enabled, live_stats, stats, start).await;
                         if !shutting_down && budgets.mark_if_reached(stats, start) {
                             shutting_down = true;
                         }
-                        match spider.on_error(url, &e) {
-                            ErrorPolicy::Abort => {
-                                error!(
-                                    target: target::CRAWL,
-                                    event = event::CRAWL_ABORT,
-                                    spider = spider.name(),
-                                    url = %url,
-                                    domain = %domain,
-                                    depth = queued.depth,
-                                    attempt = queued.retry_count,
-                                    error = %e,
-                                    error_kind = e.kind().as_str(),
-                                    "crawl.abort"
-                                );
-                                return Err(e);
-                            }
-                            ErrorPolicy::Retry(max)
-                                if retry_policy.allows_spider_retry(&e)
-                                    && queued.retry_count < max =>
-                            {
-                                observer
-                                    .notify_with(|| crate::events::CrawlEvent::RequestRetried {
-                                        spider: spider.name().to_string(),
-                                        spider_index: None,
-                                        url: url.to_string(),
-                                        domain: domain.to_string(),
-                                        depth: queued.depth,
-                                        attempt: queued.retry_count + 1,
-                                        max_attempts: max,
-                                        delay: std::time::Duration::ZERO,
-                                        error_kind: e.kind(),
-                                    })
-                                    .await?;
-                                tracing::info!(
-                                    target: target::REQUEST,
-                                    event = event::REQUEST_RETRY,
-                                    spider = spider.name(),
-                                    url = %url,
-                                    domain = %domain,
-                                    depth = queued.depth,
-                                    attempt = queued.retry_count + 1,
-                                    max_attempts = max,
-                                    retry_in_ms = 0u128,
-                                    error = %e,
-                                    error_kind = e.kind().as_str(),
-                                    "request.retry"
-                                );
-                                if !shutting_down {
-                                    stats.record_retry(domain);
-                                    #[cfg(feature = "otel")]
-                                    crate::otel::record_retry_scheduled(
-                                        spider.name(),
-                                        None,
-                                        domain,
-                                    );
-                                    update_live_stats(
-                                        live_stats_enabled,
-                                        live_stats,
-                                        stats,
-                                        start,
-                                    )
-                                    .await;
-                                    scheduler
-                                        .push_request_force(FrontierRequest::new(
-                                            queued.request.clone(),
-                                            queued.depth,
-                                            queued.retry_count + 1,
-                                        ))
-                                        .await;
-                                    scheduler.check_health().await?;
-                                    if let Some(current) = state.current_request.as_mut() {
-                                        current.ack(scheduler).await?;
-                                    }
-                                    state.current_request = None;
-                                    continue;
-                                }
-                            }
-                            ErrorPolicy::Retry(_)
-                                if retry_policy.allows_spider_retry(&e) =>
-                            {
-                                if !retry_exhausted_recorded {
-                                    stats.record_retry_exhausted(domain);
-                                    #[cfg(feature = "otel")]
-                                    crate::otel::record_retry_exhausted(
-                                        spider.name(),
-                                        None,
-                                        domain,
-                                    );
-                                    retry_exhausted_recorded = true;
-                                    update_live_stats(
-                                        live_stats_enabled,
-                                        live_stats,
-                                        stats,
-                                        start,
-                                    )
-                                    .await;
-                                }
-                                tracing::warn!(
-                                    target: target::REQUEST,
-                                    event = event::REQUEST_RETRY_EXHAUSTED,
-                                    spider = spider.name(),
-                                    url = %url,
-                                    domain = %domain,
-                                    depth = queued.depth,
-                                    attempt = queued.retry_count,
-                                    max_attempts = retry_policy.max_attempts,
-                                    error = %e,
-                                    error_kind = e.kind().as_str(),
-                                    "request.retry_exhausted"
-                                );
-                            }
-                            ErrorPolicy::Retry(_) | ErrorPolicy::Skip => {
-                                tracing::warn!(
-                                    target: target::REQUEST,
-                                    event = event::REQUEST_SKIP,
-                                    spider = spider.name(),
-                                    url = %url,
-                                    domain = %domain,
-                                    depth = queued.depth,
-                                    attempt = queued.retry_count,
-                                    error = %e,
-                                    error_kind = e.kind().as_str(),
-                                    "request.skip"
-                                );
-                            }
-                        }
+                        tracing::warn!(
+                            target: target::REQUEST,
+                            event = if retry_exhausted {
+                                event::REQUEST_RETRY_EXHAUSTED
+                            } else {
+                                event::REQUEST_SKIP
+                            },
+                            spider = spider.name(),
+                            url = %url,
+                            domain = %domain,
+                            depth = queued.depth,
+                            attempt = queued.retry_count,
+                            error = %e,
+                            error_kind = e.kind().as_str(),
+                            "request terminated"
+                        );
                         if let Some(current) = state.current_request.as_mut() {
-                            if retry_exhausted_recorded {
-                                current
-                                    .dead_letter(
-                                        scheduler,
-                                        crate::frontier::DeadLetterReason::RetryExhausted,
-                                    )
-                                    .await?;
+                            if retry_exhausted {
+                                current.dead_letter(
+                                    scheduler,
+                                    crate::frontier::DeadLetterReason::RetryExhausted,
+                                ).await?;
                             } else {
                                 current.ack(scheduler).await?;
                             }
