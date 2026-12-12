@@ -62,7 +62,7 @@ impl CrawlEngine {
     ///
     /// Unlike [`run`](Self::run), this returns immediately with an [`ItemStream`].
     /// The crawl engine runs in a spawned Tokio task; dropping the stream stops
-    /// the crawl gracefully.
+    /// the crawl gracefully. Lease-backed frontiers are rejected before spawning.
     ///
     /// # Example
     /// ```rust,ignore
@@ -81,6 +81,7 @@ impl CrawlEngine {
     where
         S: Spider + 'static,
     {
+        self.validate_durable_pairing(true)?;
         let buffer = self.stream_buffer;
         let (tx, rx) = tokio::sync::mpsc::channel(buffer);
         let cancelled = Arc::new(StreamCancellation::new());

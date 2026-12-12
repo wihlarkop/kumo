@@ -1,151 +1,22 @@
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, SystemTime},
-};
+#![cfg(all(feature = "persistence", feature = "sqlite"))]
+
+use std::path::Path;
 
 use kumo::{
-    CrawlRequest,
+    FileFrontier,
     engine::CrawlEngine,
     error::{ErrorPolicy, KumoError},
     extract::Response,
     fetch::MockFetcher,
-    frontier::{DeadLetterReason, Frontier, FrontierLease, FrontierLeaseId},
-    request::FrontierRequest,
     spider::{Output, Spider},
-    store::StdoutStore,
+    store::SqliteStore,
 };
-use tokio::sync::Mutex;
 
-struct LeaseTrackingFrontier {
-    queue: Mutex<VecDeque<FrontierRequest>>,
-    leased: Mutex<Option<FrontierRequest>>,
-    acked: Arc<AtomicBool>,
-    released: Arc<AtomicBool>,
-    dead_lettered: Arc<AtomicBool>,
-    dead_letter_reason: Arc<Mutex<Option<DeadLetterReason>>>,
-}
-
-impl LeaseTrackingFrontier {
-    fn new(
-        acked: Arc<AtomicBool>,
-        released: Arc<AtomicBool>,
-        dead_lettered: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            queue: Mutex::new(VecDeque::new()),
-            leased: Mutex::new(None),
-            acked,
-            released,
-            dead_lettered,
-            dead_letter_reason: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn with_dead_letter_reason(
-        acked: Arc<AtomicBool>,
-        released: Arc<AtomicBool>,
-        dead_lettered: Arc<AtomicBool>,
-        dead_letter_reason: Arc<Mutex<Option<DeadLetterReason>>>,
-    ) -> Self {
-        Self {
-            queue: Mutex::new(VecDeque::new()),
-            leased: Mutex::new(None),
-            acked,
-            released,
-            dead_lettered,
-            dead_letter_reason,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Frontier for LeaseTrackingFrontier {
-    async fn push(&self, url: String, depth: usize) -> bool {
-        self.push_request(CrawlRequest::get(url), depth).await
-    }
-
-    async fn push_force(&self, url: String, depth: usize, retry_count: u32) {
-        self.push_request_force(FrontierRequest::new(
-            CrawlRequest::get(url),
-            depth,
-            retry_count,
-        ))
-        .await;
-    }
-
-    async fn pop(&self) -> Option<(String, usize, u32)> {
-        self.pop_request().await.map(|queued| {
-            (
-                queued.request().url().to_string(),
-                queued.depth(),
-                queued.retry_count(),
-            )
-        })
-    }
-
-    async fn push_request(&self, request: CrawlRequest, depth: usize) -> bool {
-        self.queue
-            .lock()
-            .await
-            .push_back(FrontierRequest::new(request, depth, 0));
-        true
-    }
-
-    async fn push_request_force(&self, queued: FrontierRequest) {
-        self.queue.lock().await.push_back(queued);
-    }
-
-    async fn pop_request(&self) -> Option<FrontierRequest> {
-        self.queue.lock().await.pop_front()
-    }
-
-    async fn lease_request(&self, ttl: Duration) -> Option<FrontierLease> {
-        let queued = self.queue.lock().await.pop_front()?;
-        *self.leased.lock().await = Some(queued.clone());
-        Some(FrontierLease::new(
-            FrontierLeaseId::new("lease-1"),
-            queued,
-            Some(SystemTime::now() + ttl),
-            1,
-        ))
-    }
-
-    async fn ack_lease(&self, _lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        self.acked.store(true, Ordering::SeqCst);
-        *self.leased.lock().await = None;
-        Ok(())
-    }
-
-    async fn release_lease(&self, _lease_id: &FrontierLeaseId) -> Result<(), KumoError> {
-        self.released.store(true, Ordering::SeqCst);
-        if let Some(queued) = self.leased.lock().await.take() {
-            self.queue.lock().await.push_back(queued);
-        }
-        Ok(())
-    }
-
-    async fn dead_letter(
-        &self,
-        _lease_id: &FrontierLeaseId,
-        reason: DeadLetterReason,
-    ) -> Result<(), KumoError> {
-        self.dead_lettered.store(true, Ordering::SeqCst);
-        *self.dead_letter_reason.lock().await = Some(reason);
-        *self.leased.lock().await = None;
-        Ok(())
-    }
-
-    fn supports_leases(&self) -> bool {
-        true
-    }
-
-    async fn len(&self) -> usize {
-        self.queue.lock().await.len()
-    }
+fn frontier_snapshot(dir: &Path) -> serde_json::Value {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let filename = manifest["snapshot"]["file"].as_str().unwrap();
+    serde_json::from_slice(&std::fs::read(dir.join(filename)).unwrap()).unwrap()
 }
 
 struct LeaseSpider;
@@ -192,39 +63,32 @@ impl Spider for RetryExhaustedSpider {
 
 #[tokio::test]
 async fn engine_acks_leased_request_after_success() {
-    let acked = Arc::new(AtomicBool::new(false));
-    let released = Arc::new(AtomicBool::new(false));
-    let dead_lettered = Arc::new(AtomicBool::new(false));
-    let frontier =
-        LeaseTrackingFrontier::new(acked.clone(), released.clone(), dead_lettered.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let frontier = FileFrontier::open(dir.path()).unwrap();
+    let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
     let fetcher = MockFetcher::new().with_response("https://example.com", 200, "<h1>ok</h1>");
 
-    CrawlEngine::builder()
+    let stats = CrawlEngine::builder()
         .frontier(frontier)
         .fetcher(fetcher)
         .respect_robots_txt(false)
-        .store(StdoutStore)
+        .store(store)
         .run(LeaseSpider)
         .await
         .unwrap();
 
-    assert!(acked.load(Ordering::SeqCst));
-    assert!(!released.load(Ordering::SeqCst));
-    assert!(!dead_lettered.load(Ordering::SeqCst));
+    assert_eq!(stats.pages_crawled, 1);
+    let snapshot = frontier_snapshot(dir.path());
+    assert!(snapshot["queue"].as_array().unwrap().is_empty());
+    assert!(snapshot["leases"].as_array().unwrap().is_empty());
+    assert!(snapshot["dead_letters"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn engine_dead_letters_leased_request_after_retry_exhaustion() {
-    let acked = Arc::new(AtomicBool::new(false));
-    let released = Arc::new(AtomicBool::new(false));
-    let dead_lettered = Arc::new(AtomicBool::new(false));
-    let dead_letter_reason = Arc::new(Mutex::new(None));
-    let frontier = LeaseTrackingFrontier::with_dead_letter_reason(
-        acked.clone(),
-        released.clone(),
-        dead_lettered.clone(),
-        dead_letter_reason.clone(),
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let frontier = FileFrontier::open(dir.path()).unwrap();
+    let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
     let url = "https://example.com/retry-exhausted";
     let fetcher = MockFetcher::new().with_response(url, 200, "<h1>bad</h1>");
 
@@ -232,17 +96,17 @@ async fn engine_dead_letters_leased_request_after_retry_exhaustion() {
         .frontier(frontier)
         .fetcher(fetcher)
         .respect_robots_txt(false)
-        .store(StdoutStore)
+        .store(store)
         .run(RetryExhaustedSpider)
         .await
         .unwrap();
 
     assert_eq!(stats.retry_exhausted, 1);
-    assert!(!acked.load(Ordering::SeqCst));
-    assert!(!released.load(Ordering::SeqCst));
-    assert!(dead_lettered.load(Ordering::SeqCst));
-    assert_eq!(
-        *dead_letter_reason.lock().await,
-        Some(DeadLetterReason::RetryExhausted)
-    );
+    let snapshot = frontier_snapshot(dir.path());
+    assert!(snapshot["queue"].as_array().unwrap().is_empty());
+    assert!(snapshot["leases"].as_array().unwrap().is_empty());
+    let dead_letters = snapshot["dead_letters"].as_array().unwrap();
+    assert_eq!(dead_letters.len(), 1);
+    assert_eq!(dead_letters[0]["request"]["request"]["url"], url);
+    assert_eq!(dead_letters[0]["reason"], "retry_exhausted");
 }

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "sqlite")]
 use kumo::FileFrontier;
 use kumo::prelude::*;
 use serde::Serialize;
@@ -79,14 +80,7 @@ async fn main() -> Result<(), KumoError> {
         }))
         .init();
 
-    let frontier = FileFrontier::open("production-frontier")?.flush_every(25);
-    let state = frontier.state().await;
-    println!(
-        "frontier recovered {} queued requests and {} seen fingerprints",
-        state.queued, state.seen
-    );
-
-    let stats = CrawlEngine::builder()
+    let engine = CrawlEngine::builder()
         .concurrency(16)
         .respect_robots_txt(true)
         .politeness(
@@ -109,9 +103,26 @@ async fn main() -> Result<(), KumoError> {
         .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
         .middleware(StatusRetry::new())
         .fingerprint_policy(FingerprintPolicy::default().strip_tracking_params(true))
-        .frontier(frontier)
-        .metrics_interval(Duration::from_secs(30))
-        .store(JsonlStore::new("production-quotes.jsonl")?)
+        .metrics_interval(Duration::from_secs(30));
+
+    #[cfg(feature = "sqlite")]
+    let engine = {
+        let frontier = FileFrontier::open("production-frontier")?.flush_every(25);
+        let state = frontier.state().await;
+        println!(
+            "frontier recovered {} queued requests and {} seen fingerprints",
+            state.queued, state.seen
+        );
+        let store = SqliteStore::connect("sqlite://production-quotes.db?mode=rwc").await?;
+        engine.frontier(frontier).store(store)
+    };
+    #[cfg(not(feature = "sqlite"))]
+    let engine = {
+        println!("SQLite support is disabled; using an in-memory frontier and JSONL output");
+        engine.store(JsonlStore::new("production-quotes.jsonl")?)
+    };
+
+    let stats = engine
         .store_buffer(1_000, 100)
         .run(ProductionSpider)
         .await?;
