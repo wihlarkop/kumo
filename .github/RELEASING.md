@@ -41,20 +41,28 @@ cargo package -p kumo
 cargo publish -p kumo --dry-run
 ```
 
-Run registry-backed core consumer validation at that point. An existing-version CI package skip is not evidence that the candidate package was verified. Confirm package contents and both crates' dry-runs for the actual candidate.
+Use the normalized core package to verify the exact registry derive dependency. Check package contents, dry-run results and actual candidate identity for both crates. An existing-version check provides registry state only.
 
-## Publication workflow: current behavior and limitations
+## Publication workflow and approval gates
 
-`.github/workflows/publish.yml` is tag-driven and accepts manual workflow dispatch for a selected crate and dry-run mode. It derives the version from a tag or manifest but does not compare a tag version with the manifest. It checks crates.io for an existing version, runs workspace tests and a selected package dry-run when needed, and may publish the selected crate. GitHub releases are created on tag pushes only. A failed registry lookup is treated as absence, including network errors. These are the current workflow behaviors; they do not constitute the full consistency, downstream-resolution, feature, semver, security, license, migration, or owner-approval gates above. In particular, workflow dispatch can publish and tag-driven publication is not a substitute for explicit release authorization. Inspect the workflow at the release commit before use.
+[`publish.yml`](workflows/publish.yml) runs on release tag pushes and supports manual verification. A tag must exactly match the selected package and its manifest version (`kumo-vX.Y.Z` or `kumo-derive-vX.Y.Z`). Preflight checks out the event commit and verifies that it is reachable from live `main`, that manifest and lockfile package identities agree, and that the workspace resolves the intended derive dependency. Record the reviewed candidate SHA, lockfile digest and toolchain identity. For publication, the remote annotated tag must peel to that exact SHA. The publish job revalidates these facts after approval and checks the remote tag again immediately before publishing.
 
-A separate, owner-approved workflow repair should add fail-closed preflight validation for coordinated core/derive versions and order, changelog/tag/install consistency, dependency compatibility, package verification, and explicit protected approval before publication. Those gates are proposed future work and are not implemented by this guide. Do not modify workflows as part of documentation-only work.
+The registry lookup treats an HTTP 404 from the exact version endpoint as absence. Redirects, transport errors, unexpected status codes, malformed responses and mismatched identities stop the workflow. An existing version blocks actual publication and requires review if the registry state changes during the attempt.
+
+Manual `dry_run_only: true` runs on `main` or on an exact matching release tag. Preflight runs locked workspace tests, package listing and verification, and `cargo publish --dry-run` without the crates.io publication credential. Actual publication can start from a release tag push or a manual run on the matching tag with `dry_run_only: false`. The publish job uses the `crates-io` GitHub environment. Before publication, independently verify its required reviewers, allowed refs and release-tag protections, and confirm that bypass is disabled. Verify the scope of `CARGO_REGISTRY_TOKEN_RELEASE` and keep it only in that environment.
+
+For core, preflight inspects the normalized package archive. It checks that the derive requirement matches the reviewed manifest and resolves through crates.io to the intended exact derive version, without a local path override. Actual core publication requires that registry derive version to exist and be unyanked. A secret-free dry-run may report that the current candidate is outside the compatible derive line. Review that disposition before treating it as release evidence.
+
+Only a tag push can create a GitHub Release. This job runs after the publish job verifies the exact non-yanked registry candidate, and it rechecks the candidate, lockfile, toolchain, tag and registry before creating the Release. A manual dry-run publishes neither the crate nor a GitHub Release. Manual tagged publication does not create a GitHub Release.
+
+The workflow checks package and publication identity. Maintainers still own changelog, example and migration consistency, downstream compatibility, security and licensing, and explicit owner approval for each release action. Review the workflow at the actual release commit.
 
 ## Coordinated release procedure
 
 1. Obtain explicit owner approval for the exact versions, tags, publication order, and workflow changes (if any).
 2. Prepare a reviewed release change with matching manifests, lockfile, changelog, dependency requirement, and installation documentation. Complete integrated and path-based downstream QA before the first publication.
-3. Merge through the normal reviewed process. After owner approval, package, dry-run and publish `kumo-derive-v0.2.0`; verify registry availability and metadata.
-4. Confirm core 0.6.0 requires derive 0.2.0. Perform registry-backed core packaging, dry-run and consumer validation, then publish core only after owner approval.
-5. Verify workflow run, GitHub release, crates.io metadata, docs.rs, and fresh downstream resolution. Record any deferred checks explicitly.
+3. Merge through the normal reviewed process. Verify the standalone derive package and dry-run. After explicit owner approval for that candidate, publish derive 0.2.0 from the exact `kumo-derive-v0.2.0` tag. Verify the registry serves the exact non-yanked version.
+4. Verify that the core 0.6.0 candidate requires the compatible derive 0.2.0 line and that its normalized package resolves to the exact registry derive 0.2.0. Complete core package verification and dry-run. Publish core from `kumo-v0.6.0` only after separate owner approval.
+5. Verify the publication workflow, GitHub Release for the tag push, exact crates.io metadata and published docs.rs pages. Run fresh external consumers against the exact registry core version and record deferred checks.
 
 Never manually publish, create/delete/recreate tags, rerun a publication, alter workflow configuration, or perform destructive recovery without explicit owner approval. Do not treat an existing-version response or successful workflow run alone as proof that the coordinated release is correct.

@@ -21,13 +21,18 @@ type FrontierOverride = Option<Arc<dyn Frontier>>;
 /// Fluent builder for configuring and launching a crawl.
 ///
 /// # Example
-/// ```rust,ignore
-/// let stats = CrawlEngine::builder()
-///     .concurrency(8)
-///     .middleware(DefaultHeaders::new().user_agent("kumo/0.2"))
-///     .store(JsonlStore::new("items.jsonl"))
-///     .run(MySpider)
-///     .await?;
+/// ```rust,no_run
+/// use kumo::prelude::*;
+///
+/// async fn crawl(spider: impl Spider + 'static) -> Result<CrawlStats, KumoError> {
+///     let store = JsonlStore::new("items.jsonl")?;
+///     CrawlEngine::builder()
+///         .concurrency(8)
+///         .middleware(DefaultHeaders::new().user_agent("my-crawler/1.0"))
+///         .store(store)
+///         .run(spider)
+///         .await
+/// }
 /// ```
 pub struct CrawlEngine {
     pub(super) concurrency: usize,
