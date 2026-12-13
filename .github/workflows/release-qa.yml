@@ -1,0 +1,61 @@
+name: Release QA 0.6.0
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-qa.yml
+      - .github/qa/release-060/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-060-qa-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  qa:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'ci/release-060-hosted-qa' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == '45d4afdf5d11292d0f7e0c3f92b67590b7c64e56'
+    name: Release QA - ${{ matrix.lane }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {lane: core-locked, runner: ubuntu-24.04, rust: '1.94.0', arch: x86_64}
+          - {lane: core-consumer, runner: ubuntu-24.04, rust: '1.94.0', arch: x86_64}
+          - {lane: derive, runner: ubuntu-24.04, rust: '1.85.0', arch: x86_64}
+          - {lane: stealth, runner: ubuntu-24.04, rust: '1.98.0', arch: x86_64}
+          - {lane: mac-arm64, runner: macos-15, rust: '1.100.0', arch: arm64}
+          - {lane: mac-intel, runner: macos-15-intel, rust: '1.100.0', arch: x86_64}
+          - {lane: backend, runner: ubuntu-24.04, rust: '1.100.0', arch: x86_64}
+          - {lane: browser, runner: ubuntu-24.04, rust: '1.100.0', arch: x86_64}
+    env:
+      QA_LANE: ${{ matrix.lane }}
+      QA_RUST: ${{ matrix.rust }}
+      QA_ARCH: ${{ matrix.arch }}
+      QA_HEAD: ${{ github.event.pull_request.head.sha }}
+      QA_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Run bounded QA and record evidence
+        run: python3 -u .github/qa/release-060/run.py
+      - name: Retain bounded evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-060-${{ matrix.lane }}
+          path: ${{ runner.temp }}/release-060-evidence/
+          if-no-files-found: warn
+          retention-days: 7
