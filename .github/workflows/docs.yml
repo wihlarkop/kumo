@@ -33,7 +33,7 @@ jobs:
         working-directory: docs
 
       - name: Build site
-        run: uv run --locked mkdocs build --strict
+        run: uv run --locked zensical build --strict --config-file mkdocs.yml
         working-directory: docs
 
       - uses: actions/upload-pages-artifact@v5

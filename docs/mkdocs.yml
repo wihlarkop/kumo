@@ -9,7 +9,7 @@ docs_dir: src
 site_dir: site
 
 theme:
-  name: material
+  variant: modern
   palette:
     - scheme: default
       primary: blue grey
@@ -30,6 +30,7 @@ theme:
     - navigation.sections
     - navigation.top
     - toc.integrate
+    - content.action.edit
     - content.code.copy
     - content.code.annotate
     - content.tabs.link

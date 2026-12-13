@@ -636,5 +636,5 @@ jobs:
         working-directory: docs
 
       - name: Build docs strictly
-        run: uv run --locked mkdocs build --strict
+        run: uv run --locked zensical build --strict --config-file mkdocs.yml
         working-directory: docs
