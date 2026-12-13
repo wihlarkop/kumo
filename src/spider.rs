@@ -70,7 +70,7 @@ impl<T: serde::Serialize> Default for Output<T> {
 /// The primary interface users implement to define a spider.
 ///
 /// # Minimal example
-/// ```rust,ignore
+/// ```rust,no_run
 /// use kumo::prelude::*;
 /// use serde::Serialize;
 ///
@@ -88,7 +88,7 @@ impl<T: serde::Serialize> Default for Output<T> {
 ///
 ///     async fn parse(&self, response: &Response) -> Result<Output<Self::Item>, KumoError> {
 ///         let title = response.css("h1").first().map(|e| e.text()).unwrap_or_default();
-///         Output::new().item(Article { title })
+///         Ok(Output::new().item(Article { title }))
 ///     }
 /// }
 /// ```

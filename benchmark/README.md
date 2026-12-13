@@ -1,12 +1,16 @@
 # kumo Benchmarks
 
-Head-to-head comparison of kumo, Scrapy, and Colly scraping all 1 000 books from
-[books.toscrape.com](https://books.toscrape.com) — 50 pages, same concurrency (16),
-median of 3 runs.
+The archival tables below preserve two documented comparisons of Kumo, Scrapy,
+and Colly over 50 pages and 1,000 items. The recorded methodology specifies
+concurrency 16 and the median of three runs. Current release rankings require
+comparable runs with verified provenance.
 
-## Results — Real Site
+## Archival Results — Real Site
 
-Network I/O dominates here; this measures end-to-end throughput over the wire.
+This table records end-to-end performance against
+[books.toscrape.com](https://books.toscrape.com). Its values match the committed
+[real-site baseline](baselines/real.json). The original source SHA and raw run
+artifacts for this table are unverified.
 
 | Framework | Language | Time (s) | Items/s | Peak RSS |
 |-----------|----------|--------:|--------:|---------:|
@@ -14,12 +18,10 @@ Network I/O dominates here; this measures end-to-end throughput over the wire.
 | Colly | Go | 13.6 | 73.5 | 31.4 MB |
 | Scrapy | Python | 18.7 | 53.3 | 77.2 MB |
 
-- kumo uses **2.5× less memory** than Colly and **6.2× less** than Scrapy
-- kumo is **4% faster** than Colly; Scrapy trails by ~31%
+## Archival Results — Local Mock Server
 
-## Results — Local Mock Server
-
-Network removed; this measures raw framework throughput (parsing, routing, concurrency).
+This table records end-to-end performance on the local fixture. The exact
+source SHA, run ID and raw artifacts for these values are unverified.
 
 | Framework | Language | Time (s) | Items/s | Peak RSS |
 |-----------|----------|--------:|--------:|---------:|
@@ -27,14 +29,20 @@ Network removed; this measures raw framework throughput (parsing, routing, concu
 | Colly | Go | 0.24 | 4 098 | 15.8 MB |
 | Scrapy | Python | 5.57 | 180 | 69.9 MB |
 
-- kumo is **3.0× faster** than Colly and **69× faster** than Scrapy at raw parsing throughput
-- kumo's memory advantage: **1.4× over Colly**, **6.2× over Scrapy**
+The committed [local baseline](baselines/local.json) came from
+[GitHub Actions run 26966198174](https://github.com/wihlarkop/kumo/actions/runs/26966198174)
+at `4fca89f7a2ccf0e541b16db4993e4ed6bd4c1a2d`. It records 17,857.1 items/s
+for Kumo and 45,454.5 items/s for Colly, reversing the ordering in the
+archival table. The baseline and table represent separate observations.
+Comparable runs with verified source, workload and environment are required
+to establish a current ranking.
 
 ## Scaling Results — Local Mock Server
 
 The previous scale table used one serial pagination chain, which did not keep
 multiple requests runnable and therefore could not measure scheduler scaling.
-It has been removed.
+The table was removed. The [retained legacy results](results/scale/) use the
+original 1,000-item fixture.
 
 The current `scale` workflow is Kumo-specific and uses 64 independent
 pagination chains, four pages per chain, for 5,120 items. It measures
@@ -282,9 +290,8 @@ that used the documented toolchain, workload, run count, and concurrency.
 Include the baseline update in its own reviewed commit so performance reference
 changes remain visible in Git history.
 
-The initial local baseline comes from successful GitHub Actions run
-`26966198174`. The initial real-site baseline matches the documented real-site
-results above.
+The two initial baselines and their provenance are described with the
+archival results above.
 
 ## Microbenchmarks
 
