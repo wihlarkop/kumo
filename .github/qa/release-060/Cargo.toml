@@ -1,0 +1,37 @@
+[package]
+name = "kumo-hosted-release-qa"
+version = "0.0.0"
+edition = "2024"
+publish = false
+rust-version = "1.94"
+
+[workspace]
+resolver = "2"
+
+[features]
+backend = ["kumo/persistence", "kumo/postgres", "kumo/sqlite", "kumo/redis-frontier", "dep:redis", "dep:sqlx", "dep:tempfile", "dep:serde_json", "dep:async-trait"]
+browser = ["kumo/browser"]
+
+[dependencies]
+kumo = { path = "../../..", default-features = false }
+tokio = { version = "1.52.3", features = ["rt", "macros", "time", "net", "io-util"] }
+async-trait = { version = "0.1.89", optional = true }
+serde_json = { version = "1.0.157", optional = true }
+redis = { version = "=1.2.2", default-features = false, features = ["tokio-rustls-comp"], optional = true }
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "sqlite", "json", "runtime-tokio", "tls-rustls-aws-lc-rs"], optional = true }
+tempfile = { version = "3.27.0", optional = true }
+
+[[test]]
+name = "backend"
+path = "tests/backend.rs"
+required-features = ["backend"]
+
+[[test]]
+name = "browser"
+path = "tests/browser.rs"
+required-features = ["browser"]
+
+[[bin]]
+name = "crash_probe"
+path = "src/bin/crash_probe.rs"
+required-features = ["backend"]
