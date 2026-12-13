@@ -36,7 +36,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-Core `kumo` declares `rust-version = "1.94"` (isolated downstream consumer and MSRV verification remain unverified and are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136), deferred to final QA, including for recipes that omit `stealth`). See [Getting Started](getting-started.md) and [Feature Flags](feature-flags.md) for `kumo-derive` versioning, optional feature MSRV/resolver caveats, and the difference between published `kumo 0.5.0` and unreleased `main`.
+The unpublished source candidate declares core `0.6.0` and derive `0.2.0`. The registry recipe above installs the published release. [hosted QA #216](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) verified Rust 1.94.0 for locked core and representative path consumers, 1.85.0 for standalone derive, and 1.98.0 for locked stealth+browser on the pre-versioned source. [Windows QA](https://github.com/wihlarkop/kumo/issues/137#issuecomment-7673683241) exercised typed derive fallback and object_store 0.14 interoperability in path consumers. Versioned packages and untested feature combinations remain pending.
 
 ## 30-Second Example
 

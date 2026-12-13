@@ -6,6 +6,8 @@ description: Runnable kumo examples covering basic spiders, selectors, LLM extra
 
 All examples live in the [`examples/`](https://github.com/wihlarkop/kumo/tree/main/examples) folder. Run any of them with `cargo run --example <name>`.
 
+These repository examples are for the unpublished `kumo 0.6.0` / `kumo-derive 0.2.0` source candidate. Use the matching checkout or pin its Git revision.
+
 ## Basic Spiders
 
 ### `quotes.rs` - minimal spider

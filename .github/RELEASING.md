@@ -4,15 +4,15 @@ This is the authoritative maintainer guide. `RELEASE.md` points here. Release wo
 
 ## Current versions and next coordinated release
 
-The pinned source declares `kumo` 0.5.0 (Rust 1.94) and `kumo-derive` 0.1.3 (standalone Rust 1.85). The coordinator verified tags kumo-v0.5.0 and kumo-derive-v0.1.3; tags alone do not prove registry publication. Verify current registry metadata before release. The planned coordinated versions are core 0.6.0 and derive 0.2.0; they are plans, not published versions.
+The unpublished candidate declares `kumo 0.6.0` (Rust 1.94) and `kumo-derive 0.2.0` (standalone Rust 1.85). The latest verified registry versions are `kumo 0.5.0` and `kumo-derive 0.1.3`, with corresponding existing Git tags.
 
-When the core release adopts derive 0.2.0, publish `kumo-derive` 0.2.0 first and wait until crates.io serves it. Then publish `kumo` 0.6.0 with its derive dependency requirement updated to 0.2.0. Never publish a new derive expansion that the old core dependency requirement (0.1.3) can resolve: downstream users of core 0.5.0 must not silently receive incompatible macro expansions. The derive 0.1.x line must never contain expansions requiring hidden exports unavailable in published core 0.5.0. The incompatible expansion belongs in the separately versioned derive 0.2.0 line.
+After separate publication approval, publish `kumo-derive` 0.2.0 first and wait until crates.io serves it. Then publish `kumo` 0.6.0 with its existing `^0.2.0` derive requirement. Never publish a new derive expansion that the old core dependency requirement (0.1.3) can resolve: downstream users of core 0.5.0 must not silently receive incompatible macro expansions. The derive 0.1.x line must never contain expansions requiring hidden exports unavailable in published core 0.5.0. The incompatible expansion belongs in the separately versioned derive 0.2.0 line.
 
 ## Release consistency gates
 
 Before requesting release approval, review the complete source diff and verify all of the following agree exactly: package versions in manifests, lockfile package records, changelog headings and notes, annotated release/tag names (`kumo-vX.Y.Z`, `kumo-derive-vX.Y.Z`), workflow tag selection, and installation/version examples in documentation. Verify the crate dependency requirement and release order. Do not copy stale tag or version examples.
 
-Validate fresh downstream dependency resolution, default and optional feature compatibility, semver/API impact, security advisories, license compatibility, migration and storage compatibility, and packaged crate contents (package listing, package verification and publish dry-run). Check docs.rs and published crate metadata after an authorized publication. Current core MSRV is Rust 1.94; optional `stealth` has a Rust 1.98 target, pending actual validation. Standalone derive declares Rust 1.85; actual MSRV validation remains deferred. Do not claim any of these validations passed without evidence. During source-first stabilization, builds and tests are deferred. Run the following checks only in the separately authorized final QA phase on a capacity-safe host.
+[hosted QA #216](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) verified Rust 1.94.0 for locked core and representative path consumers, 1.85.0 for standalone derive, and 1.98.0 for locked stealth+browser on the pre-versioned source. [Windows QA](https://github.com/wihlarkop/kumo/issues/137#issuecomment-7673683241) exercised typed derive fallback and object_store 0.14 interoperability in path consumers. Versioned packages and untested feature combinations remain pending. Complete the versioned candidate's API review, package and downstream checks, security audit, and license and redistribution review before release. The previous advisory results apply to the graph that was scanned. Registry-backed core package verification requires the exact non-yanked derive 0.2.0 to be available first.
 
 ## Final QA checklist
 
@@ -33,7 +33,7 @@ cargo package -p kumo-derive
 cargo publish -p kumo-derive --dry-run
 ```
 
-The derive integration command includes the existing trybuild cases. The optional `stealth` feature uses wreq and BoringSSL and requires CMake and NASM; its Rust 1.98 boundary must be validated. Verify actual minimum toolchains separately: core Rust 1.94, standalone derive Rust 1.85, and stealth Rust 1.98. Verify fresh downstream resolution and consumer builds, semver, security, licenses, and migration and storage behavior. Before derive publication use integrated and path-based downstream QA; after derive 0.2.0 is available in the registry, verify the core candidate with:
+The derive integration command includes the existing trybuild cases. The optional `stealth` feature uses wreq and BoringSSL and requires CMake and NASM; its Rust 1.98 boundary was tested on the locked pre-versioned configuration. Verify actual minimum toolchains separately: core Rust 1.94, standalone derive Rust 1.85, and stealth Rust 1.98. Verify fresh downstream resolution and consumer builds, semver, security, licenses, and migration and storage behavior. Before derive publication use integrated and path-based downstream QA; after derive 0.2.0 is available in the registry, verify the core candidate with:
 
 ```sh
 cargo package -p kumo --list
