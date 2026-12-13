@@ -1,5 +1,5 @@
 ---
-description: kumo is an async web crawling and extraction framework for Rust — Scrapy for Rust: lightweight, fast, reliable, and developer-friendly.
+description: "kumo is an async web crawling and extraction framework for Rust — Scrapy for Rust: lightweight, fast, reliable, and developer-friendly."
 ---
 
 # kumo
