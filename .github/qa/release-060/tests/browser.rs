@@ -1,3 +1,5 @@
+use kumo::error::KumoError;
+use kumo::extract::Response;
 use kumo::fetch::{BrowserConfig, BrowserFetcher, Fetcher};
 use kumo::middleware::FetchRequest;
 use std::{
@@ -8,6 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Semaphore,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -151,6 +154,19 @@ async fn late_creation_closes_before_replacement() {
     println!("late real Chrome target was closed and only then was the waiting fetch admitted");
 }
 
+async fn assert_admission_closed(result: Result<Response, KumoError>) {
+    let semaphore = Semaphore::new(1);
+    semaphore.close();
+    let expected = semaphore.acquire().await.unwrap_err().to_string();
+    match result {
+        Err(KumoError::Browser(payload)) => {
+            assert_eq!(payload, expected, "unexpected Browser error payload");
+        }
+        Err(other) => panic!("expected closed-semaphore Browser error, got {other:?}"),
+        Ok(_) => panic!("expected closed-semaphore Browser error, got a successful response"),
+    }
+}
+
 #[tokio::test]
 async fn uncertain_creation_stops_admission() {
     let (fixture, browser) = Fixture::launch("uncertain").await;
@@ -163,9 +179,7 @@ async fn uncertain_creation_stops_admission() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(result, Err(error) if error.to_string().contains("browser session is closed"))
-    );
+    assert_admission_closed(result).await;
     fixture.seen("close-browser").await;
     assert!(!fixture.state.join("create-2").exists());
     println!("admission closed after the bounded uncertain-creation recovery window");
@@ -182,9 +196,7 @@ async fn close_failure_preserves_output_and_stops_admission() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(result, Err(error) if error.to_string().contains("browser session is closed"))
-    );
+    assert_admission_closed(result).await;
     fixture.seen("close-browser").await;
     assert!(!fixture.state.join("create-2").exists());
     println!(

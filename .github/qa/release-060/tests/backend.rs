@@ -99,13 +99,13 @@ async fn pg_case(table: &str, redis: bool, buffered: bool) {
         .await
         .unwrap();
 
-    let engine = if let Some(key) = key {
+    let initial_crawl = if let Some(key) = key {
         engine(redis_frontier(key, "default").await, store, buffered)
     } else {
         engine(FileFrontier::open(&dir).unwrap(), store, buffered)
     };
     let (tx, mut rx) = broadcast::channel(64);
-    let task = tokio::spawn(engine.events(tx).run(ItemSpider {
+    let task = tokio::spawn(initial_crawl.events(tx).run(ItemSpider {
         seed: true,
         marker: GOOD,
     }));
