@@ -584,18 +584,102 @@ jobs:
           key: ${{ runner.os }}-cargo-package-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-package-
 
+      - name: Verify candidate identity and registry prerequisites
+        id: registry
+        run: |
+          python3 - <<'PY'
+          import json
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          expected = {"kumo": "0.6.0", "kumo-derive": "0.2.0"}
+          with open("Cargo.toml", "rb") as f:
+              core = tomllib.load(f)
+          with open("kumo-derive/Cargo.toml", "rb") as f:
+              derive = tomllib.load(f)
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          assert core["package"]["version"] == expected["kumo"]
+          assert derive["package"]["version"] == expected["kumo-derive"]
+          dep = core["dependencies"]["kumo-derive"]
+          assert dep["version"] == "^0.2.0" and dep.get("optional") is True
+          assert dep.get("path") == "kumo-derive"
+          local = {(p["name"], p["version"]) for p in lock["package"] if p.get("source") is None}
+          assert set(expected.items()) <= local
+          print("CANDIDATE_IDENTITY=PASS")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError("unexpected registry redirect")
+
+          opener = urllib.request.build_opener(NoRedirect)
+          def lookup(name, version):
+              req = urllib.request.Request(
+                  f"https://crates.io/api/v1/crates/{name}/{version}",
+                  headers={"User-Agent": "wihlarkop/kumo ci package dry-run"},
+              )
+              try:
+                  with opener.open(req, timeout=15) as response:
+                      if response.status != 200:
+                          raise RuntimeError(f"unexpected HTTP {response.status}")
+                      raw = response.read(65537)
+                      if len(raw) > 65536:
+                          raise RuntimeError("registry response exceeds 64 KiB")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return "ABSENT"
+                  raise RuntimeError(f"registry HTTP {e.code}") from e
+              body = json.loads(raw)
+              crate = body.get("version")
+              if not isinstance(crate, dict) or crate.get("crate") != name or crate.get("num") != version:
+                  raise RuntimeError("registry crate/version identity mismatch")
+              if crate.get("yanked") is not False:
+                  raise RuntimeError("registry version is yanked or yanked state is missing")
+              return "AVAILABLE"
+
+          derive_state = lookup("kumo-derive", expected["kumo-derive"])
+          core_state = lookup("kumo", expected["kumo"])
+          print(f"DERIVE_REGISTRY_PREREQUISITE={derive_state}")
+          print(f"CORE_REGISTRY_PREREQUISITE={core_state}")
+          if derive_state == "ABSENT":
+              if core_state == "AVAILABLE":
+                  raise RuntimeError("published core is inconsistent with missing required derive")
+              print("::notice::CORE_REGISTRY_PACKAGE=NOT_RUN (derive prerequisite absent)")
+              with open("/tmp/kumo-package-state", "w") as f:
+                  f.write("PREPUBLICATION")
+          else:
+              with open("/tmp/kumo-package-state", "w") as f:
+                  f.write("REGISTRY_READY" if core_state == "ABSENT" else "CORE_ALREADY_PUBLISHED")
+          with open("/tmp/kumo-package-summary", "w") as f:
+              f.write(f"| Derive registry prerequisite | {derive_state} |\\n| Core registry prerequisite | {core_state} |\\n")
+          PY
+          cat /tmp/kumo-package-summary >> "$GITHUB_STEP_SUMMARY"
+
       - name: Dry-run kumo-derive package
         run: cargo publish -p kumo-derive --dry-run
 
-      - name: Dry-run kumo package
+      - name: Report deferred core package verification
+        if: success()
         run: |
-          version="$(awk '/^\[package\]/{in_package=1; next} /^\[/{in_package=0} in_package && /^version = / {gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
-          if curl --fail --silent --show-error \
-            --user-agent "wihlarkop/kumo ci package dry-run" \
-            "https://crates.io/api/v1/crates/kumo/${version}" > /dev/null; then
-            echo "kumo@${version} already exists on crates.io; skipping package dry-run."
-          else
-            cargo publish -p kumo --dry-run
+          if [ "$(cat /tmp/kumo-package-state)" = "PREPUBLICATION" ]; then
+            echo "CORE_REGISTRY_PACKAGE=NOT_RUN (derive prerequisite absent)"
+            echo "| Core normalized package verification | NOT RUN (derive prerequisite absent) |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Dry-run normalized kumo package
+        if: success()
+        run: |
+          state="$(cat /tmp/kumo-package-state)"
+          if [ "$state" = "CORE_ALREADY_PUBLISHED" ]; then
+            echo "CORE_REGISTRY_PACKAGE=NOT_RUN (already published)"
+            echo "| Core normalized package verification | NOT RUN (already published) |" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$state" = "REGISTRY_READY" ]; then
+            cargo package -p kumo --dry-run
+            echo "CORE_REGISTRY_PACKAGE=PASS"
+            echo "| Core normalized package verification | PASS |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   benchmarks:

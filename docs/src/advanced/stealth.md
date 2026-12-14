@@ -20,15 +20,15 @@ The `stealth` feature replaces the default `reqwest` HTTP client with `wreq`, wh
 
 Because published `kumo 0.5.0` requires yanked `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"`, fresh downstream installations cannot enable `features = ["stealth"]` from crates.io `0.5.0` (only pre-existing lockfiles that already pinned those versions before they were yanked can continue using them).
 
-Until a new crates.io release is published after stabilization QA, `stealth` requires working in a local checkout of `main` (for example `cargo run --example stealth --features stealth`) or pinning a verified `main` git revision on **Rust 1.98+** (the locked stealth+browser combination passed hosted QA #216; registry-backed consumers remain pending):
+Until a new crates.io release is published after stabilization QA, `stealth` requires working in a local checkout of `main` (for example `cargo run --example stealth --features stealth`) or using a local candidate checkout on **Rust 1.98+** (the locked stealth+browser combination passed hosted QA #216; registry-backed consumers remain pending):
 
 ```toml
-# Unreleased main (requires Rust >= 1.98, cmake, and nasm; pending downstream QA):
+# Unreleased candidate checkout (requires Rust >= 1.98, cmake, and nasm):
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", rev = "009c149fd7490d4cb7056ed968c66b6147ab47a8", features = ["stealth"] }
+kumo = { path = "/path/to/your/kumo-checkout", features = ["stealth"] }
 ```
 
-## Migration Notes
+Replace `/path/to/your/kumo-checkout` with the path to your local reviewed candidate checkout. The candidate is unpublished; registry-backed package acceptance remains pending.\n\n## Migration Notes
 
 Kumo 0.3.14 migrated the optional `stealth` fetcher from `rquest` to `wreq`
 because the previously locked `rquest` version was yanked, and `main` (unreleased)

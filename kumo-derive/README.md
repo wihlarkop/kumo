@@ -17,6 +17,8 @@ Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) — generat
 
 ## Installation
 
+For candidate examples below, replace `/path/to/your/kumo-checkout` with the path to your local reviewed candidate checkout. The candidate is not yet available from crates.io.
+
 ### Published `kumo 0.5.0` (`kumo-derive 0.1.3`)
 
 ```toml
@@ -29,11 +31,11 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-### Unreleased `main` (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
+### Unreleased candidate checkout (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
 
 ```toml
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", rev = "2b1987fb6536e83ab9d4344d8d67b3bf382402c1", features = ["derive"] }
+kumo = { path = "/path/to/your/kumo-checkout", features = ["derive"] }
 async-trait = "0.1" # needed if your crate implements `#[async_trait::async_trait] impl Spider`
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }

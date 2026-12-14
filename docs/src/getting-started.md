@@ -6,7 +6,7 @@ description: Install kumo and write your first Rust web spider in minutes - step
 
 ## Prerequisites
 
-- **Rust 1.94+** (stable toolchain, Rust 2024 edition) declared in `Cargo.toml` (`rust-version = "1.94"`) for core `kumo` and standard features (isolated downstream consumer smoke and minimum-toolchain verification are tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) and deferred to final QA)
+- **Rust 1.94+** (stable toolchain, Rust 2024 edition) declared in `Cargo.toml` (`rust-version = "1.94"`) for core `kumo` and standard features (Rust 1.94.0 locked-core verification passed in hosted QA #216; additional downstream consumer smoke and untested feature combinations remain tracked in [#128](https://github.com/wihlarkop/kumo/issues/128) and [#136](https://github.com/wihlarkop/kumo/issues/136) for final QA)
   - **Optional `stealth` feature:** In published `kumo 0.5.0`, the manifest requires `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"` (locked at `5.3.0` and `GPL-3.0` `2.2.6` in the `kumo-v0.5.0` repository `Cargo.lock`); because all compatible `wreq 5.x` and `wreq-util 2.x` releases are yanked on crates.io, Cargo's dependency resolver will not select them in a fresh downstream project without an existing lockfile pinning those versions. On `main` (unreleased), `stealth` requires non-yanked `wreq = "^0.16.5"` and `wreq-util = "^0.2.1"` (`Apache-2.0`), which declare `rust-version = "1.98"` (target MSRV **Rust 1.98+**, locked combination verified in #216; registry-backed consumers pending), plus **cmake** and **nasm** to build BoringSSL.
   - **Derive:** Published 0.5.0 with derive 0.1.3 requires direct `async-trait` and, for LLM fallback, `serde_json`. The candidate expands through `kumo::__private`; generated code requires neither a direct `async-trait` dependency nor a direct `serde_json` dependency. Keep dependencies used in your own code, including `async-trait` for an explicit `#[async_trait::async_trait]` on `impl Spider`. Derive builds standalone on Rust 1.85, while a Kumo core consumer needs Rust 1.94 or newer.
 - `tokio` runtime
@@ -40,19 +40,19 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-### Unreleased `main` (Pinned Revision; Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
+### Unreleased candidate checkout (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
 
-To test unreleased `main` features before the next crates.io release (for example, expanded `#[derive(Extract)]` types or `#189` macro hygiene without direct `serde_json`):
+To test the reviewed, unpublished candidate source before a crates.io release, replace `/path/to/your/kumo-checkout` with the path to your local candidate checkout (for example, expanded `#[derive(Extract)]` types or `#189` macro hygiene without direct `serde_json`):
 
 ```toml
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", rev = "2b1987fb6536e83ab9d4344d8d67b3bf382402c1", features = ["derive"] }
+kumo = { path = "/path/to/your/kumo-checkout", features = ["derive"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-Note: `features = ["derive"]` does **not** enable `stealth`. Using `stealth` on `main` requires adding `"stealth"` to `features`, installing `cmake` and `nasm`, and targeting **Rust 1.98+**.
+Note: `features = ["derive"]` does **not** enable `stealth`. Using `stealth` from the candidate checkout requires adding `"stealth"` to `features`, installing `cmake` and `nasm`, and targeting **Rust 1.98+**.
 
 The published recipe resolves core `0.5.0` and compatible derive `0.1.3`. The pinned candidate source uses core `0.6.0` and workspace derive `0.2.0`; enable `derive` on `kumo` to import `Extract` from the prelude. [hosted QA #216](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) verified Rust 1.94.0 for locked core and representative path consumers, 1.85.0 for standalone derive, and 1.98.0 for locked stealth+browser on the pre-versioned source. [Windows QA](https://github.com/wihlarkop/kumo/issues/137#issuecomment-7673683241) exercised typed derive fallback and object_store 0.14 interoperability in path consumers. Versioned packages and untested feature combinations remain pending.
 
