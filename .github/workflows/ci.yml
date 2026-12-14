@@ -589,7 +589,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
-          import re
+          import os
           import tomllib
           import urllib.error
           import urllib.request
@@ -601,6 +601,9 @@ jobs:
           def fail(message):
               raise SystemExit(message)
 
+          def reject_constant(value):
+              fail(f"invalid registry JSON constant: {value}")
+
           def pairs_no_duplicates(pairs):
               value = {}
               for key, item in pairs:
@@ -608,23 +611,6 @@ jobs:
                       fail(f"duplicate/ambiguous registry JSON field: {key}")
                   value[key] = item
               return value
-
-          def cargo_floor(value):
-              match = re.fullmatch(r"\s*\^?\s*(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\s*", value)
-              if not match:
-                  fail(f"unsupported or ambiguous Cargo requirement: {value!r}")
-              return tuple(map(int, match.groups()))
-
-          def matches(req, version):
-              floor = cargo_floor(req)
-              candidate = cargo_floor(version)
-              if candidate < floor:
-                  return False
-              if floor[0] > 0:
-                  return candidate[0] == floor[0]
-              if floor[1] > 0:
-                  return candidate[:2] == floor[:2]
-              return candidate == floor
 
           core = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           derive = tomllib.loads(Path("kumo-derive/Cargo.toml").read_text(encoding="utf-8"))
@@ -636,16 +622,16 @@ jobs:
           dep = core.get("dependencies", {}).get("kumo-derive")
           if not isinstance(dep, dict) or dep.get("path") != "kumo-derive" or dep.get("optional") is not True:
               fail("core derive workspace path/optional relationship mismatch")
-          if not matches(dep.get("version", ""), EXPECTED_DERIVE[1]):
-              fail("core derive requirement does not admit the intended derive candidate")
-          local = [p for p in lock.get("package", []) if p.get("source") is None and p.get("name") in {"kumo", "kumo-derive"}]
+          if dep.get("version") not in ("0.2.0", "^0.2.0"):
+              fail("core derive requirement is outside the intended caret requirement")
+          packages = lock.get("package", [])
           for name, version in (EXPECTED_CORE, EXPECTED_DERIVE):
-              records = [p for p in local if p.get("name") == name and p.get("version") == version]
-              if len(records) != 1:
+              records = [p for p in packages if p.get("name") == name]
+              if len(records) != 1 or records[0].get("version") != version or "source" in records[0]:
                   fail(f"Cargo.lock has ambiguous or missing local identity for {name}@{version}")
-          core_records = [p for p in local if p.get("name") == "kumo" and p.get("version") == EXPECTED_CORE[1]]
-          edge_names = [str(x).split(" ", 1)[0] for x in core_records[0].get("dependencies", [])]
-          if edge_names.count("kumo-derive") != 1:
+          core_record = next(p for p in packages if p.get("name") == "kumo")
+          edges = [edge for edge in core_record.get("dependencies", []) if edge.split()[0] == "kumo-derive"]
+          if edges != ["kumo-derive"]:
               fail("Cargo.lock does not contain exactly one core-to-workspace-derive edge")
           print("CANDIDATE_IDENTITY=PASS (bare/caret Cargo requirement equivalence accepted)")
 
@@ -689,19 +675,19 @@ jobs:
               )
               try:
                   with opener.open(request, timeout=15) as response:
-                      if response.status != 200:
+                      if response.status != 200 or response.geturl() != request.full_url:
                           fail(f"unexpected HTTP status {response.status} for {name}@{version}")
                       raw = response.read(65537)
                       if len(raw) > 65536:
                           fail(f"oversized registry response for {name}@{version}")
               except urllib.error.HTTPError as error:
-                  if error.code == 404:
+                  if error.code == 404 and error.geturl() == request.full_url:
                       return "ABSENT"
                   fail(f"registry returned HTTP {error.code} for {name}@{version}")
               except (urllib.error.URLError, TimeoutError, OSError) as error:
                   fail(f"registry transport failure for {name}@{version}: {error}")
               try:
-                  body = json.loads(raw, object_pairs_hook=pairs_no_duplicates)
+                  body = json.loads(raw, object_pairs_hook=pairs_no_duplicates, parse_constant=reject_constant)
               except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as error:
                   fail(f"malformed registry JSON for {name}@{version}: {error}")
               if not isinstance(body, dict) or set(body) != {"version"} or not isinstance(body["version"], dict):
@@ -718,9 +704,9 @@ jobs:
           result = classify(derive_state, core_state)
           print(f"DERIVE_REGISTRY_PREREQUISITE={derive_state}")
           print(f"CORE_REGISTRY_PREREQUISITE={core_state}")
-          with open("${GITHUB_OUTPUT}", "a", encoding="utf-8") as output:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"derive_state={derive_state}\ncore_state={core_state}\nphase={result}\n")
-          with open("${GITHUB_STEP_SUMMARY}", "a", encoding="utf-8") as summary:
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("| Gate | Result |\n|---|---|\n")
               summary.write(f"| Candidate identity | PASS |\n| Synthetic decision branches | PASS |\n")
               summary.write(f"| Derive registry prerequisite | {derive_state} |\n| Core registry prerequisite | {core_state} |\n")
@@ -734,7 +720,7 @@ jobs:
           echo "DERIVE_PACKAGE_VERIFICATION=PASS"
           echo "| Derive package verification | PASS |" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Decide core package disposition after derive verification
+      - name: Verify core package when registry prerequisites are ready
         id: core_disposition
         env:
           PHASE: ${{ steps.package_state.outputs.phase }}
@@ -744,15 +730,15 @@ jobs:
             PREPUBLICATION)
               echo "CORE_REGISTRY_PACKAGE=NOT_RUN (derive prerequisite absent)"
               echo "| Core normalized package verification | NOT RUN (derive prerequisite absent) |" >> "$GITHUB_STEP_SUMMARY"
-              echo "run_core=false" >> "$GITHUB_OUTPUT"
+              exit 0
               ;;
             REGISTRY_READY)
-              echo "run_core=true" >> "$GITHUB_OUTPUT"
+              # Continue with the mandatory core package checks.
               ;;
             CORE_ALREADY_PUBLISHED)
               echo "CORE_REGISTRY_PACKAGE=NOT_RUN (already published)"
               echo "| Core normalized package verification | NOT RUN (already published) |" >> "$GITHUB_STEP_SUMMARY"
-              echo "run_core=false" >> "$GITHUB_OUTPUT"
+              exit 0
               ;;
             *)
               echo "Unknown package phase: '$PHASE'" >&2
@@ -760,15 +746,10 @@ jobs:
               ;;
           esac
 
-      - name: Verify and package normalized core with derive enabled
-        if: steps.core_disposition.outputs.run_core == 'true'
-        run: |
-          set -euo pipefail
           cargo package --locked -p kumo --features derive
           python3 - <<'PY'
           import json
           import os
-          import re
           import subprocess
           import tarfile
           import tempfile
@@ -799,6 +780,8 @@ jobs:
                           if stream is None:
                               raise SystemExit(f"unreadable archive entry: {member.name}")
                           dest.write_bytes(stream.read())
+              if not (root / f"kumo-{core_version}" / "assets/logo.png").is_file():
+                  raise SystemExit("approved logo path is missing from the core archive")
               manifest_path = root / f"kumo-{core_version}" / "Cargo.toml"
               if not manifest_path.is_file():
                   raise SystemExit("normalized core manifest missing")
@@ -827,8 +810,8 @@ jobs:
               core = roots[0]
               deps = [d for d in core.get("dependencies", []) if d.get("name") == "kumo-derive"]
               normalized_req = "^" + requirement if not requirement.startswith("^") else requirement
-              if len(deps) != 1 or deps[0].get("req") != normalized_req or "derive" not in deps[0].get("features", []):
-                  raise SystemExit("normalized metadata derive requirement/feature is ambiguous")
+              if len(deps) != 1 or deps[0].get("req") != normalized_req:
+                  raise SystemExit("normalized metadata derive requirement is ambiguous")
               resolved = [p for p in packages if p.get("name") == "kumo-derive"]
               if len(resolved) != 1:
                   raise SystemExit("normalized metadata resolved zero or multiple derive packages")
@@ -838,10 +821,13 @@ jobs:
               graph = metadata.get("resolve") or {}
               nodes = [n for n in graph.get("nodes", []) if n.get("id") == core.get("id")]
               edges = [e for e in nodes[0].get("deps", []) if e.get("pkg") == selected.get("id")] if len(nodes) == 1 else []
-              if len(edges) != 1:
+              if graph.get("root") != core.get("id") or len(nodes) != 1 or "derive" not in nodes[0].get("features", []):
+                  raise SystemExit("derive is not enabled on the normalized core node")
+              if len(edges) != 1 or edges[0].get("name") != "kumo_derive":
                   raise SystemExit("normalized graph does not contain exactly one core-to-registry-derive edge")
-              print(f"NORMALIZED_CORE_PACKAGE=PASS ({core_version}; kumo-derive@{derive_version}; registry source; derive feature edge)")
+              print(f"NORMALIZED_CORE_METADATA=PASS ({core_version}; kumo-derive@{derive_version}; registry source; derive feature edge)")
           PY
+          cargo publish --locked -p kumo --features derive --dry-run
           echo "CORE_REGISTRY_PACKAGE=PASS"
           echo "| Core normalized registry package verification | PASS |" >> "$GITHUB_STEP_SUMMARY"
   benchmarks:
