@@ -6,16 +6,18 @@ Procedural macro crate for [kumo](https://github.com/wihlarkop/kumo) — generat
 
 ## Version & Compatibility Status
 
-- **Latest published crates.io release:** `kumo 0.5.0` with `kumo-derive 0.1.3` (these are also the versions currently declared in `main`'s manifests).
+- **Latest published crates.io release:** `kumo 0.5.0` with `kumo-derive 0.1.3`.
   - Supports `String` and `Option<String>` fields.
   - Macro expansion emits `::async_trait::async_trait` and (for `llm_fallback`) `::serde_json::*`, so published `0.5.0` consumers must keep `async-trait` (and `serde_json` when using `llm_fallback`) in direct `[dependencies]`.
 - **Unreleased `main` (planned coordinated `kumo 0.6.0` / `kumo-derive 0.2.0` release):**
   - Adds numeric scalars, `bool`, `Vec<T>`, and nested `Extract` structs.
   - Macro expansion now routes `async_trait` and `serde_json` through `::kumo::__private` ([#189](https://github.com/wihlarkop/kumo/pull/189)), so `#[derive(Extract)]` no longer requires `serde_json` in direct `[dependencies]`.
-  - `kumo-derive/Cargo.toml` declares `rust-version = "1.85"`. The earlier pinned Git revision `2b1987fb6536e83ab9d4344d8d67b3bf382402c1` still contains Rust 1.88+ `if let` chains; PR [#197](https://github.com/wihlarkop/kumo/pull/197) removed them from current `main`. Standalone Rust 1.85 compilation and downstream verification remain deferred. The coordinated `kumo-derive 0.2.0` / core `kumo 0.6.0` publication compatibility blocker remains tracked separately in [#161](https://github.com/wihlarkop/kumo/issues/161); core `kumo` targets Rust **1.94+**.
-  - Fresh downstream consumer resolution and MSRV verification remain unverified (deferred to final QA under [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136)), including for recipes that omit `stealth`.
+  - The candidate expands through `kumo::__private`; generated code requires neither a direct `async-trait` dependency nor a direct `serde_json` dependency. Keep dependencies used in your own code, including `async-trait` for an explicit `#[async_trait::async_trait]` on `impl Spider`. Derive builds standalone on Rust 1.85, while a Kumo core consumer needs Rust 1.94 or newer.
+  - [hosted QA #216](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) verified Rust 1.94.0 for locked core and representative path consumers, 1.85.0 for standalone derive, and 1.98.0 for locked stealth+browser on the pre-versioned source. [Windows QA](https://github.com/wihlarkop/kumo/issues/137#issuecomment-7673683241) exercised typed derive fallback and object_store 0.14 interoperability in path consumers. Versioned packages and untested feature combinations remain pending.
 
 ## Installation
+
+For candidate examples below, replace `/path/to/your/kumo-checkout` with the path to your local reviewed candidate checkout. The candidate is not yet available from crates.io.
 
 ### Published `kumo 0.5.0` (`kumo-derive 0.1.3`)
 
@@ -29,11 +31,11 @@ tokio = { version = "1", features = ["full"] }
 # serde_json = "1"
 ```
 
-### Unreleased `main` (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
+### Unreleased candidate checkout (Planned `kumo 0.6.0` / `kumo-derive 0.2.0`)
 
 ```toml
 [dependencies]
-kumo = { git = "https://github.com/wihlarkop/kumo", rev = "2b1987fb6536e83ab9d4344d8d67b3bf382402c1", features = ["derive"] }
+kumo = { path = "/path/to/your/kumo-checkout", features = ["derive"] }
 async-trait = "0.1" # needed if your crate implements `#[async_trait::async_trait] impl Spider`
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }

@@ -12,7 +12,38 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 
 ## kumo
 
-### Unreleased
+### 0.6.0 — Unreleased candidate
+
+The 0.5.1 and 0.5.2 entries below are historical development notes. Neither version was found in crates.io metadata or the repository release tags.
+
+- Managed HTTP enforces response body limits, including decoded bodies, with
+  `CrawlEngine::max_response_bytes(...)` and `KumoError::ResponseTooLarge`.
+  Oversized responses fail without truncation and are terminal. The idle read
+  timeout and total request deadline remain distinct.
+- Retry accounting distinguishes scheduled retries from terminal outcomes.
+  Exhausted attempts record a terminal failure; intermediate retryable failures
+  are not counted as separate terminal errors.
+- `run_all` closes spiders that opened successfully and preserves the primary
+  failure when cleanup also fails. Dropping `ItemStream` stops follow-up work
+  and allows in-flight cleanup to settle.
+- Browser tab permits cover creation through cleanup. Uncertain target creation
+  or failed close can stop further admission; a completed response is preserved
+  when subsequent close fails.
+- `FileFrontier` uses format-v2 snapshots with a manifest. Back up the frontier
+  directory before opening legacy state with the new version. The migration
+  preserves legacy data; older binaries do not read the v2 snapshot as their
+  current state. See [frontier migration](frontier.md).
+- Redis ACLs must permit `EVALSHA` and `SCRIPT LOAD` in addition to the commands
+  used by the scripts. A confirmed `NOSCRIPT` triggers a single load and retry.
+  An ambiguous transport error does not trigger a blind replay.
+- **Report compatibility:** downstream exhaustive `CrawlStats` or `CrawlReport`
+  literals and patterns must account for added fields. Prefer
+  `CrawlStats { ..Default::default() }` with the fields you set, construct
+  reports via `CrawlReport::from(stats)`, and use `..` in partial patterns.
+  Report JSON readers should accept additive fields, including store and retry
+  summaries, timings and browser fallback counters.
+- **Cloud compatibility:** use `object_store = "0.14"` for direct backend
+  construction with the candidate `CloudStore`. Published 0.5.0 uses 0.13.
 
 - Lease-backed crawls now require a supported pairing: built-in `FileFrontier`
   or `RedisFrontier` with the concrete `PostgresStore` or `SqliteStore`,
@@ -40,14 +71,14 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
   `GPL-3.0` `wreq-util 2.2.6` to `wreq 0.16.5` and `wreq-util 0.2.1`
   (`Apache-2.0`), preserving public `StealthProfile` / `StealthHttpFetcher`
   APIs and Kumo's core Rust `1.94` MSRV while introducing an optional
-  `stealth`-only minimum of Rust `1.98` (pending final verification) for the
+  `stealth`-only minimum of Rust `1.98` (verified for the locked stealth+browser configuration in #216) for the
   next release boundary.
 - Expanded `otel` production metrics from final-report-only request counters to
   live crawl counters for scheduled, deduped, skipped, completed, retried,
   retry-exhausted, robots-blocked, failed, scraped-item, and dropped-item
   events, plus a successful request duration histogram.
 
-### 0.5.2 - 2026-06-19
+#### Earlier unreleased changes recorded under 0.5.2
 
 - Improved production crawling, failure diagnosis, and benchmark
   interpretation documentation.
@@ -78,7 +109,7 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 - SQL stores now write `store_many()` batches with one multi-row insert
   statement per transaction for SQLite, Postgres, and MySQL.
 
-### 0.5.1 - 2026-06-04
+#### Earlier unreleased changes recorded under 0.5.1
 
 - Added `otel` production metrics for final crawl report counters, per-request
   successful fetch latency histograms, and bounded store queue/write signals.
@@ -459,7 +490,11 @@ Full release notes are on [GitHub Releases](https://github.com/wihlarkop/kumo/re
 
 ## kumo-derive
 
-### Unreleased
+### 0.2.0 — Unreleased candidate
+
+- Added typed LLM fallback for eligible scalar and optional fields, including numeric and Boolean results.
+- Generated code uses hidden `kumo::__private` exports. Consumers need direct dependencies only for their own code, rather than for generated `async-trait` or `serde_json` paths. Use this macro line with the coordinated Kumo 0.6 core; keep it outside the published core's `^0.1.3` range.
+- Removed Rust 1.88 let-chains. Exact Rust 1.85.0 built the standalone derive crate in #216; a core consumer needs Rust 1.94 or newer.
 
 - Added backward-compatible `#[derive(Extract)]` support for numeric scalar
   fields, `bool`, `Option<T>`, and `Vec<T>` where `T` is `String`, `bool`, or a

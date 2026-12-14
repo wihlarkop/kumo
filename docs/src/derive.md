@@ -22,7 +22,7 @@ The `derive` feature on `kumo` pulls in the companion `kumo-derive` procedural-m
 !!! warning "Published `0.5.0` (`kumo-derive 0.1.3`) vs. unreleased `main` & MSRV (#161)"
     - **Published on crates.io (`kumo 0.5.0` / `kumo-derive 0.1.3`):** supports `String` and `Option<String>` fields, plus `css`, `attr`, `re`, `text`, `default`, `transform`, and `llm_fallback`.
     - **Unreleased on `main`:** numeric scalar fields (`u32`, `f64`, etc.), `bool`, `Option<T>`, `Vec<T>`, and nested `Extract` structs (`Seller`, `Option<Seller>`, `Vec<Seller>`) are implemented on `main` (`#96`, `#99`) and are not yet published on crates.io.
-    - **MSRV & downstream dependencies ([#161](https://github.com/wihlarkop/kumo/issues/161)):** `kumo-derive/Cargo.toml` currently declares `rust-version = "1.85"`, while `main` uses Rust 1.88+ `if let` chains; always target `kumo`'s Rust **1.94+** MSRV (isolated downstream MSRV verification is pending final QA under [#128](https://github.com/wihlarkop/kumo/issues/128) / [#136](https://github.com/wihlarkop/kumo/issues/136)). Generated `Extract` impls also currently reference `::async_trait::async_trait` (and `::serde_json::*` when `llm_fallback` is used), so downstream crates must include `async-trait`, `serde` (`features = ["derive"]`), and `serde_json` (for `llm_fallback`) in `[dependencies]` until `#161` is resolved.
+    - **Candidate MSRV and hygiene:** The candidate expands through `kumo::__private`; generated code requires neither a direct `async-trait` dependency nor a direct `serde_json` dependency. Keep dependencies used in your own code, including `async-trait` for an explicit `#[async_trait::async_trait]` on `impl Spider`. Derive builds standalone on Rust 1.85, while a Kumo core consumer needs Rust 1.94 or newer. Published 0.5.0 retains the direct dependencies shown above.
 
 ## Basic Usage
 
@@ -148,7 +148,7 @@ let client = AnthropicClient::new(std::env::var("ANTHROPIC_API_KEY")?);
 let book = Book::extract_from(&el, Some(&client)).await?;
 ```
 
-In published `kumo 0.5.0` (`kumo-derive 0.1.3`), `llm_fallback` applies to `String` and `Option<String>` fields (and requires `serde_json = "1"` in `[dependencies]` until [#161](https://github.com/wihlarkop/kumo/issues/161) is resolved). On `main` (unreleased), `llm_fallback` is explicitly rejected on `Vec<T>` fields and cannot be combined with `default`; fallback chains are not supported.
+In published `kumo 0.5.0` (`kumo-derive 0.1.3`), `llm_fallback` applies to `String` and `Option<String>` fields (and requires `serde_json = "1"` in `[dependencies]` for the published version). On `main` (unreleased), `llm_fallback` is explicitly rejected on `Vec<T>` fields and cannot be combined with `default`; fallback chains are not supported.
 
 ### Nested structs _(unreleased on `main`)_
 
