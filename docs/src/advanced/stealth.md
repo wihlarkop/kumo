@@ -28,7 +28,9 @@ Until a new crates.io release is published after stabilization QA, `stealth` req
 kumo = { path = "/path/to/your/kumo-checkout", features = ["stealth"] }
 ```
 
-Replace `/path/to/your/kumo-checkout` with the path to your local reviewed candidate checkout. The candidate is unpublished; registry-backed package acceptance remains pending.\n\n## Migration Notes
+Replace `/path/to/your/kumo-checkout` with the path to your local reviewed candidate checkout. The candidate is unpublished; registry-backed package acceptance remains pending.
+
+## Migration Notes
 
 Kumo 0.3.14 migrated the optional `stealth` fetcher from `rquest` to `wreq`
 because the previously locked `rquest` version was yanked, and `main` (unreleased)
