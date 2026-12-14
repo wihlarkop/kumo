@@ -1,85 +1,56 @@
-# kumo
+<p align="center">
+  <img src="assets/logo.png" alt="Kumo logo" width="160">
+</p>
+
+# Kumo
 
 [![CI](https://github.com/wihlarkop/kumo/actions/workflows/ci.yml/badge.svg)](https://github.com/wihlarkop/kumo/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/kumo.svg)](https://crates.io/crates/kumo)
 [![docs.rs](https://docs.rs/kumo/badge.svg)](https://docs.rs/kumo)
-[![Docs](https://img.shields.io/badge/docs-kumo.wihlarkop.com-blue)](https://kumo.wihlarkop.com)
+[![Documentation](https://img.shields.io/badge/docs-kumo.wihlarkop.com-blue)](https://kumo.wihlarkop.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/wihlarkop/kumo/blob/main/LICENSE)
 
-<p align="center">
-  <img src="assets/logo.png" alt="kumo logo" width="200">
-</p>
+**Scrapy for Rust.** An async web crawling and extraction framework built on Tokio.
 
-**Scrapy for Rust** — a lightweight, fast, reliable, and developer-friendly async web crawling and extraction framework.
+Define a spider, control how pages are fetched and scheduled, extract the data you need, and send results to files, databases, or object storage. Optional features let you add browser automation, LLM extraction, distributed frontiers, and telemetry without enabling them all by default.
 
-**kumo** (Japanese for *spider* / *cloud*) gives you a trait-based, Tokio-native API for building spiders that fetch pages with bounded concurrency, apply scheduling and robots policies, including per-hop checks for engine-managed standard HTTP, extract structured, semi-structured, or unstructured data, and persist results to files, databases, or object storage.
-
-## Capabilities
-
-### Crawling, Politeness & Scheduling
-- **Async-first engine** — Tokio-based `CrawlEngine` with bounded concurrency (`JoinSet`), `run()`, `run_all()` for multi-spider crawls, and `stream()` for real-time item consumption
-- **Politeness & robots.txt** — per-domain concurrency and delay (`PolitenessPolicy`), plus cached `robots.txt` enforcement with `Crawl-delay` support (enabled by default)
-- **Middleware & retries** — `DefaultHeaders`, `UserAgentRotator`, `ProxyRotator`, token-bucket `RateLimiter`, EWMA `AutoThrottle`, and `StatusRetry` with `Retry-After` and exponential backoff
-- **Request & link control** — `CrawlRequest` priority, method/body, headers, metadata, and `dont_filter`; `LinkExtractor` with allow/deny regexes, domain scoping, and `restrict_css`; `SitemapSpider` for `sitemap.xml` and sitemap indexes
-- **Deduplication & caching** — Bloom filter URL deduplication and disk-backed `.http_cache(dir)` with optional TTL for eligible opaque fetchers. Managed standard HTTP bypasses the disk cache
-
-### Extraction (Structured, Semi-Structured & Unstructured)
-- **Structured** — `#[derive(Extract)]` macro (`derive` feature), JSONPath (`jsonpath` feature), and schema-guided LLM extraction (`claude`, `openai`, `gemini`, `ollama` features)
-- **Semi-structured** — CSS selectors (`res.css(...)` via `scraper`) and XPath selectors (`xpath` feature) for HTML/XML documents
-- **Unstructured** — raw text or binary response access (`res.text() -> Option<&str>`, `res.bytes() -> &[u8]`), element text (`el.text()`), regex extraction (`res.re(...)`, `el.re_first(...)`), and schema-guided LLM extraction from unstructured source content
-
-### Storage, Frontiers & Observability
-- **Pluggable stores & pipelines** — `JsonlStore`, `JsonStore`, `CsvStore`, `StdoutStore`, `PostgresStore`, `SqliteStore`, `MySqlStore`, `CloudStore` (S3, GCS, Azure), and item pipelines (`FilterPipeline`, `RequireFields`, `DropDuplicates`)
-- **Frontiers & recovery** — in-memory frontier, file-backed `FileFrontier` (`persistence` feature), and distributed `RedisFrontier` (`redis-frontier` feature)
-- **Browser & stealth fetchers** — headless Chromium via `chromiumoxide` (`browser` feature) and HTTP TLS/HTTP2 fingerprint spoofing (`stealth` feature; see version/MSRV caveats below)
-- **Observability** — typed `CrawlEvent` signals, async `CrawlHook` extension points, `CrawlStats` / `CrawlReport`, periodic metrics logging, and OpenTelemetry OTLP/gRPC export (`otel` feature)
-
-On unreleased `main`, lease-backed `FileFrontier` and `RedisFrontier` crawls
-support the concrete `PostgresStore` and `SqliteStore`, directly or with Kumo's
-managed store buffer. Other stores, custom lease-enabled frontiers, and
-`.stream()` are rejected for lease-backed crawls; the default in-memory
-frontier remains compatible with every store.
-Use a file-backed SQLite database when output must persist across restarts.
-This is backend acknowledgement, not exactly-once delivery or a universal
-power-loss durability guarantee. See [Frontiers](docs/src/frontier.md) and
-[Stores](docs/src/stores.md) for configuration and recovery details.
-
-## Performance & Benchmarks
-
-Benchmark methodology, fixtures, and harness scripts live in [`benchmark/`](https://github.com/wihlarkop/kumo/tree/main/benchmark). Historical cross-framework snapshot numbers previously shown here conflicted with the committed local baseline and are undergoing provenance reconciliation in [#101](https://github.com/wihlarkop/kumo/issues/101); avoid treating older snapshots as current cross-framework rankings until verified reruns are published.
+[Documentation](https://kumo.wihlarkop.com) · [Examples](https://github.com/wihlarkop/kumo/tree/main/examples) · [API reference](https://docs.rs/kumo) · [Changelog](https://kumo.wihlarkop.com/changelog/)
 
 ## Installation
 
-Add `kumo` (latest published release: **`0.5.0`**) and its required runtime/trait dependencies to `Cargo.toml`:
+This README describes the **Kumo 0.6** source and API line. Use the registry recipe below once `0.6.0` is available on [crates.io](https://crates.io/crates/kumo).
 
 ```toml
 [dependencies]
-kumo = "0.5"
+kumo = "0.6"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
-To use `#[derive(Extract)]` with published **`kumo 0.5.0`** (which pulls in published **`kumo-derive 0.1.3`**; do not depend on `kumo-derive` directly):
+Before registry publication, replace the `kumo` dependency with a path to your local checkout:
 
 ```toml
-[dependencies]
-kumo = { version = "0.5", features = ["derive"] }
-async-trait = "0.1"
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["full"] }
-# Required on published kumo 0.5.0 when using #[extract(llm_fallback = "...")]:
-# serde_json = "1"
+kumo = { path = "/path/to/kumo" }
 ```
 
-> **Published `0.5.0` vs. Unreleased `main` (Planned `0.6.0`):**
-> - **Versions:** Crates.io serves `kumo 0.5.0` and `kumo-derive 0.1.3`. The source candidate declares `kumo 0.6.0` and `kumo-derive 0.2.0`; use a pinned Git revision or local path for candidate builds.
-> - **Scoped QA:** [hosted QA #216](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) verified Rust 1.94.0 for locked core and representative path consumers, 1.85.0 for standalone derive, and 1.98.0 for locked stealth+browser on the pre-versioned source. [Windows QA](https://github.com/wihlarkop/kumo/issues/137#issuecomment-7673683241) exercised typed derive fallback and object_store 0.14 interoperability in path consumers. Versioned packages and untested feature combinations remain pending.
-> - **Candidate derive:** Supports numeric and Boolean scalars, optional and vector fields, nested `Extract` structs, and typed LLM fallback. The candidate expands through `kumo::__private`; generated code requires neither a direct `async-trait` dependency nor a direct `serde_json` dependency. Keep dependencies used in your own code, including `async-trait` for an explicit `#[async_trait::async_trait]` on `impl Spider`. Derive builds standalone on Rust 1.85, while a Kumo core consumer needs Rust 1.94 or newer.
-> - **Optional `stealth` feature:** Published `kumo 0.5.0` requires `wreq = "^5.3.0"` and `wreq-util = "^2.2.6"`, whose compatible crates.io releases are yanked; fresh downstream resolution of `kumo = { version = "0.5", features = ["stealth"] }` will fail without an existing lockfile pinning them. On unreleased `main`, `stealth` uses non-yanked `wreq = "^0.16.5"` and `wreq-util = "^0.2.1"` (`Apache-2.0`), targets **Rust 1.98+**, and requires `cmake` and `nasm`.
-> - **See [Getting Started](https://kumo.wihlarkop.com/getting-started/) and [Feature Flags](https://kumo.wihlarkop.com/feature-flags/)** for full recipes, `object_store` version alignment, and `main` migration notes.
+For typed extraction, enable `derive` on the same Kumo dependency (do not add `kumo-derive` separately). The 0.6 line uses `kumo-derive 0.2` and generated code needs no direct `async-trait` or `serde_json` dependency; keep `async-trait` for your own `impl Spider`.
 
-## Quick Start
+Existing 0.5 users: see the [0.5.0 README](https://github.com/wihlarkop/kumo/blob/kumo-v0.5.0/README.md) and [installation guide](https://kumo.wihlarkop.com/getting-started/) for version-specific recipes. Published 0.5 uses derive 0.1.3, with different macro dependency requirements.
+
+### Rust requirements
+
+| Component | Minimum Rust |
+| --- | --- |
+| Core Kumo | 1.94 |
+| Standalone `kumo-derive` | 1.85 |
+| Optional `stealth` feature | 1.98, plus CMake and NASM |
+
+These floors were verified for scoped pre-versioned configurations, not every possible feature combination. See the [feature guide](https://kumo.wihlarkop.com/feature-flags/) and [QA evidence](https://github.com/wihlarkop/kumo/pull/216#issuecomment-7675466928) for details.
+
+## Quick start
+
+A spider that extracts quotes, follows pagination, and writes JSONL output using the 0.6 API:
 
 ```rust
 use kumo::prelude::*;
@@ -131,46 +102,58 @@ async fn main() -> Result<(), KumoError> {
 }
 ```
 
-Browse runnable examples (production crawl controls, rate limiting, database stores, LLM extraction, browser mode, and selectors) in [`examples/`](https://github.com/wihlarkop/kumo/tree/main/examples) and [`examples/README.md`](https://github.com/wihlarkop/kumo/blob/main/examples/README.md).
+For more runnable examples, see the [examples directory](https://github.com/wihlarkop/kumo/tree/main/examples) and [example guide](https://kumo.wihlarkop.com/examples/).
+
+## Features
+
+| Area | Capabilities |
+| --- | --- |
+| Crawling | Tokio-native engine, bounded concurrency, multiple spiders, item streaming, request priority and link/sitemap discovery |
+| Politeness | Robots.txt and crawl delays, per-domain concurrency, rate limiting, auto-throttle, retries with Retry-After, proxy and user-agent rotation |
+| Extraction | CSS, regex, optional XPath and JSONPath, typed `#[derive(Extract)]`, schema-guided LLM extraction |
+| Storage | JSONL, JSON, CSV, stdout, optional PostgreSQL, SQLite, MySQL, S3, GCS and Azure; filter and deduplicate items with pipelines |
+| Frontiers | In-memory scheduling, optional file-backed and Redis frontiers, lease-backed recovery for supported storage pairings |
+| Fetching | Standard HTTP, optional Chromium browser and TLS/HTTP2 fingerprint profiles |
+| Observability | Typed events, async hooks, crawl reports, periodic metrics and optional OpenTelemetry export |
+
+Engine-managed standard HTTP applies scope, robots and hostname admission checks per hop, and bypasses the legacy disk HTTP cache. Customized, direct, browser, fallback and stealth clients have different enforcement boundaries; see [production crawling](https://kumo.wihlarkop.com/advanced/production-crawling/).
+
+### Optional features
+
+| Enable | Use for |
+| --- | --- |
+| `derive` | Typed extraction via procedural macros |
+| `xpath`, `jsonpath` | XPath or JSONPath selectors |
+| `claude`, `openai`, `gemini`, `ollama` | LLM extraction providers |
+| `browser`, `stealth` | Chromium browsing and optional HTTP fingerprint profiles |
+| `persistence`, `redis-frontier` | Persistent and distributed frontiers |
+| `sqlite`, `postgres`, `mysql` | Database stores |
+| `cloud`, `cloud-s3`, `cloud-gcs`, `cloud-azure` | Object storage |
+| `otel` | OpenTelemetry export |
+
+See the [complete feature guide](https://kumo.wihlarkop.com/feature-flags/) for dependencies and recipes. The published 0.5.0 stealth dependency ranges are yanked; fresh registry resolution requires the updated 0.6 dependency graph or a compatible existing lockfile. Direct object-store consumers should match the Kumo version: `object_store 0.14` for 0.6, `0.13` for 0.5.
+
+### Durable crawling
+
+In the 0.6 line, lease-backed built-in `FileFrontier` and `RedisFrontier` support concrete `PostgresStore` and `SqliteStore` directly or through the managed store buffer. Other stores, custom lease-enabled frontiers, and `.stream()` are rejected for lease-backed crawls; the default in-memory frontier retains store compatibility.
+
+Use file-backed SQLite when output must survive restarts. The acknowledgement boundary is not an exactly-once delivery or universal power-loss durability guarantee. See [frontiers](https://kumo.wihlarkop.com/frontier/) and [stores](https://kumo.wihlarkop.com/stores/) for recovery and migration.
 
 ## Documentation
 
-Full documentation is hosted at **[kumo.wihlarkop.com](https://kumo.wihlarkop.com)**:
+- **Start:** [Getting started](https://kumo.wihlarkop.com/getting-started/) · [Feature flags](https://kumo.wihlarkop.com/feature-flags/) · [Spiders](https://kumo.wihlarkop.com/spiders/)
+- **Extract:** [Extractors](https://kumo.wihlarkop.com/extractors/) · [Derive macros](https://kumo.wihlarkop.com/derive/)
+- **Operate:** [Middleware](https://kumo.wihlarkop.com/middleware/) · [Stores](https://kumo.wihlarkop.com/stores/) · [Production crawling](https://kumo.wihlarkop.com/advanced/production-crawling/) · [Reports and diagnosis](https://kumo.wihlarkop.com/advanced/production-reports/)
+- **Learn:** [Examples](https://kumo.wihlarkop.com/examples/) · [Streaming](https://kumo.wihlarkop.com/advanced/stream/) · [Changelog](https://kumo.wihlarkop.com/changelog/)
 
-- [Getting Started](https://kumo.wihlarkop.com/getting-started/) — installation, prerequisites, and first spider
-- [Feature Flags](https://kumo.wihlarkop.com/feature-flags/) — optional features, MSRV boundaries, and `0.5.0` vs. `main`
-- [Spiders](https://kumo.wihlarkop.com/spiders/) — `Spider` trait, `CrawlEngine`, and stats
-- [Extractors](https://kumo.wihlarkop.com/extractors/) — CSS, XPath, Regex, JSONPath, `#[derive(Extract)]`, LLM
-- [derive(Extract)](https://kumo.wihlarkop.com/derive/) — macro attributes and field types
-- [Middleware](https://kumo.wihlarkop.com/middleware/) — rate limiting, auto-throttle, retry, proxy rotation
-- [Stores](https://kumo.wihlarkop.com/stores/) — JSONL, JSON, CSV, PostgreSQL, SQLite, MySQL, Cloud
-- [Production Crawling](https://kumo.wihlarkop.com/advanced/production-crawling/) — baseline configuration, durable output, and recovery
-- [Production Reports and Diagnosis](https://kumo.wihlarkop.com/advanced/production-reports/) — health signals, timings, and failure diagnosis
-- [Advanced Topics](https://kumo.wihlarkop.com/advanced/stream/) — item stream, OpenTelemetry, stealth, browser, and more
-- [Examples](https://kumo.wihlarkop.com/examples/) — walkthroughs and runnable recipes
-- [Changelog](https://github.com/wihlarkop/kumo/blob/main/docs/src/changelog.md) — release history and unreleased changes
+## Benchmarks
 
-## Contributing & Security
+The [benchmark suite](https://github.com/wihlarkop/kumo/tree/main/benchmark) contains methodology, fixtures and harness scripts. Historical cross-framework figures are being reconciled in [#101](https://github.com/wihlarkop/kumo/issues/101); they are not current verified rankings.
 
-See [`CONTRIBUTING.md`](https://github.com/wihlarkop/kumo/blob/main/CONTRIBUTING.md) for contributor guidelines and [`SECURITY.md`](https://github.com/wihlarkop/kumo/blob/main/SECURITY.md) for responsible vulnerability reporting.
+## Contributing and security
 
-For local pre-commit checks (`cargo fmt` and `cargo clippy`), you can install [lefthook](https://github.com/evilmartians/lefthook):
-
-```bash
-# macOS
-brew install lefthook
-
-# Windows
-scoop install lefthook
-# or: winget install lefthook
-
-# Linux
-curl -1sLf 'https://dl.lefthook.dev/setup.sh' | sh
-
-# Activate the hooks
-lefthook install
-```
+See [CONTRIBUTING.md](https://github.com/wihlarkop/kumo/blob/main/CONTRIBUTING.md) for development and pre-commit guidance, and [SECURITY.md](https://github.com/wihlarkop/kumo/blob/main/SECURITY.md) for responsible vulnerability reporting.
 
 ## License
 
-[MIT](https://github.com/wihlarkop/kumo/blob/main/LICENSE)
+[MIT](https://github.com/wihlarkop/kumo/blob/main/LICENSE).
